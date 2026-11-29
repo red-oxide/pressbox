@@ -39,6 +39,9 @@ own releases.
 
 ### Project
 
+- devfmt only formats Nix, shell, just, TOML, Markdown, JSON and YAML unless
+  told otherwise, so `nix/treefmt.nix` turns on Rust.
+
 - Both clients are
   [nix-wrapper-modules](https://github.com/nix-community/nix-wrapper-modules)
   wrappers (`wrappers.pressbox`, `wrappers.pressbox-iced`, and
