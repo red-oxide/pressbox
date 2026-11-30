@@ -4,8 +4,8 @@
 name: Update tack pins
 
 # Every input (nixpkgs, crane, fenix, devfmt, nix-wrapper-modules) is a tack
-# pin in .tack/pins.toml. Relock them daily and open a PR when anything
-# moved.
+# pin in .tack/pins.toml. Relock them daily and commit the new lock to master
+# when anything moved.
 
 on:
   schedule:
@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -52,16 +51,14 @@ jobs:
       - name: Check the flake still evaluates
         run: nix flake check --no-build
 
-      - name: Open pull request
-        uses: peter-evans/create-pull-request@v7
+      # GITHUB_TOKEN can't open PRs in this org, and PRs it opened wouldn't
+      # run CI anyway, so commit the checked lock straight to master like
+      # devfmt does.
+      - name: Commit and push the lock
+        uses: stefanzweifel/git-auto-commit-action@v7
         with:
-          branch: update-pins
-          delete-branch: true
-          commit-message: "chore(tack): update pins"
-          title: "chore(tack): update pins"
-          body: |
-            `tack update` moved these pins:
+          commit_message: |
+            chore(tack): update pins
 
-            ```
             ${{ steps.update.outputs.summary }}
-            ```
+          file_pattern: .tack/pins.lock.json
