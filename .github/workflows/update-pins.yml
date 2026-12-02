@@ -37,16 +37,24 @@ jobs:
           name: red-oxide
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
+      # tack asks GitHub's API for each pin; without a token the anonymous
+      # rate limit fails most of them. pipefail: a failed update fails the
+      # step instead of being hidden by sed.
       - name: Update pins
         id: update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          out=$(nix run github:manic-systems/tack/v2.0.0 -- update 2>&1 | sed 's/\x1b\[[0-9;]*m//g')
+          set -o pipefail
+          status=0
+          out=$(nix run github:manic-systems/tack/v2.0.0 -- update 2>&1 | sed 's/\x1b\[[0-9;]*m//g') || status=$?
           echo "$out"
           {
             echo "summary<<EOF"
             echo "$out"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
+          exit "$status"
 
       - name: Check the flake still evaluates
         run: nix flake check --no-build
