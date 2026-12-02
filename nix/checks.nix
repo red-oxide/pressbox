@@ -330,6 +330,94 @@
             machine.succeed("systemctl is-active pressbox.service")
           '';
         };
+
+        # fullText under the module's sandbox with the default, public-only
+        # link fetching (the test above lifts it to reach localhost). The
+        # article sits on another machine at a public-looking address;
+        # checking it isn't one of the server's own needs netlink.
+        nixos-vm-public-links = pkgs.testers.runNixOSTest {
+          name = "pressbox-public-links";
+          nodes = {
+            web = {
+              networking.firewall.allowedTCPPorts = [ 80 ];
+              services.nginx = {
+                enable = true;
+                virtualHosts.default = {
+                  default = true;
+                  root = pkgs.linkFarm "site" {
+                    "feed.xml" = pkgs.writeText "feed.xml" ''
+                      <?xml version="1.0"?>
+                      <rss version="2.0"><channel><title>Titles only</title>
+                        <item><title>Away</title><guid>a-1</guid><link>http://11.0.0.1/away.html</link></item>
+                        <item><title>Home</title><guid>h-1</guid><link>http://11.0.0.2/home.html</link></item>
+                      </channel></rss>
+                    '';
+                    "away.html" = pkgs.writeText "away.html" ''
+                      <html><head><title>Away</title></head><body>
+                        <nav><a href="/">Home</a></nav>
+                        <article><h1>Away</h1>
+                          ${lib.concatStrings (
+                            lib.replicate 8 "<p>The article a titles-only feed links to, fetched from afar.</p>"
+                          )}
+                        </article>
+                      </body></html>
+                    '';
+                  };
+                };
+              };
+            };
+            machine = {
+              imports = [ self.nixosModules.default ];
+              environment.etc."pressbox-token" = {
+                text = "test-token";
+                mode = "0400";
+              };
+              environment.systemPackages = [
+                pkgs.curl
+                pkgs.jq
+              ];
+              services.pressbox = {
+                enable = true;
+                tokenFile = "/etc/pressbox-token";
+                feeds.news = {
+                  # The feed itself may be anywhere; only its links are
+                  # held to public addresses.
+                  url = "http://web/feed.xml";
+                  fullText = true;
+                };
+              };
+              # Started once the public addresses are up, so the articles
+              # aren't tried (and given up on) before they're reachable.
+              systemd.services.pressbox.wantedBy = lib.mkForce [ ];
+            };
+          };
+          testScript = ''
+            auth = "-H 'Authorization: Bearer test-token'"
+            start_all()
+            web.wait_for_unit("nginx.service")
+            web.succeed("ip addr add 11.0.0.1/24 dev eth1")
+            machine.wait_for_unit("multi-user.target")
+            machine.succeed("ip addr add 11.0.0.2/24 dev eth1")
+            machine.succeed("curl -sf http://11.0.0.1/away.html | grep -q 'fetched from afar'")
+            machine.systemctl("start pressbox.service")
+            machine.wait_for_open_port(8470)
+
+            items = f"curl -sf {auth} 'localhost:8470/api/v1/items?feed=news'"
+            machine.wait_until_succeeds(f"{items} | jq -e '.items | length == 2'")
+            away = machine.succeed(
+                f"{items} | jq '.items[] | select(.title == \"Away\") | .id'"
+            ).strip()
+            machine.wait_until_succeeds(
+                f"curl -sf {auth} localhost:8470/api/v1/items/{away} | jq -r .content"
+                " | grep -q 'fetched from afar'"
+            )
+            # A link to the server's own address is still refused, by name.
+            machine.wait_until_succeeds(
+                "journalctl -u pressbox | grep -q \"11.0.0.2/home.html is one of this machine's own addresses\""
+            )
+            machine.fail("journalctl -u pressbox | grep -q \"couldn't be listed\"")
+          '';
+        };
       };
     };
 }

@@ -120,47 +120,79 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether an address is one of this machine's own, on any interface. A
-/// server with a public address would otherwise reach its own services
-/// that way, as if from the internet but past any firewall in between.
-/// Looked up each time, so addresses that change are still caught.
-pub fn is_own(ip: IpAddr) -> bool {
-    let canonical = |ip: IpAddr| match ip {
+/// An address as compared with this machine's: IPv4-mapped IPv6 as IPv4.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
-    };
-    let ip = canonical(ip);
-    match nix::ifaddrs::getifaddrs() {
-        Ok(addrs) => addrs
-            .filter_map(|a| a.address)
-            .filter_map(|a| {
-                a.as_sockaddr_in()
-                    .map(|v4| IpAddr::V4(v4.ip()))
-                    .or_else(|| a.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
-            })
-            .any(|own| canonical(own) == ip),
-        Err(e) => {
-            // Refuse rather than risk it: the fetch fails and is retried.
-            warn!("listing this machine's addresses: {e}");
-            true
+    }
+}
+
+/// This machine's own addresses, on any interface. A server with a public
+/// address would otherwise reach its own services that way, as if from the
+/// internet but past any firewall in between. Looked up each time, so
+/// addresses that change are still caught.
+///
+/// Needs a netlink socket: a systemd unit has to allow `AF_NETLINK` in
+/// `RestrictAddressFamilies`.
+fn own_addresses() -> Result<Vec<IpAddr>, String> {
+    let addrs = nix::ifaddrs::getifaddrs().map_err(|e| e.to_string())?;
+    Ok(addrs
+        .filter_map(|a| a.address)
+        .filter_map(|a| {
+            a.as_sockaddr_in()
+                .map(|v4| IpAddr::V4(v4.ip()))
+                .or_else(|| a.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+        })
+        .map(canonical)
+        .collect())
+}
+
+/// Why a URL fetched for a feed may not connect to an address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    NotPublic,
+    Own,
+    /// This machine's addresses couldn't be listed, so a public address
+    /// might be one of them: refused rather than risk it.
+    Unchecked(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPublic => f.write_str(NOT_PUBLIC),
+            Self::Own => f.write_str("one of this machine's own addresses"),
+            Self::Unchecked(e) => write!(
+                f,
+                "unchecked, as this machine's own addresses couldn't be listed ({e})"
+            ),
         }
     }
 }
 
 /// Whether a URL fetched for a feed may connect to an address: public, and
-/// not this machine's.
-fn allowed(ip: IpAddr) -> bool {
-    is_public(ip) && !is_own(ip)
+/// not one of `own` (this machine's, from [`own_addresses`]).
+fn refusal(ip: IpAddr, own: &Result<Vec<IpAddr>, String>) -> Option<Refusal> {
+    if !is_public(ip) {
+        return Some(Refusal::NotPublic);
+    }
+    match own {
+        Ok(own) => own.contains(&canonical(ip)).then_some(Refusal::Own),
+        Err(e) => Some(Refusal::Unchecked(e.clone())),
+    }
 }
 
-/// Whether a URL names a non-public address outright (`http://10.0.0.1/`).
-/// Host names are checked when they are resolved, by [`PublicOnly`].
-fn names_private_address(url: &reqwest::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => !allowed(ip.into()),
-        Some(url::Host::Ipv6(ip)) => !allowed(ip.into()),
-        Some(url::Host::Domain(_)) | None => false,
-    }
+/// Why a URL names an address it may not reach outright
+/// (`http://10.0.0.1/`), if it does. Host names are checked when they are
+/// resolved, by [`PublicOnly`].
+fn names_refused_address(url: &reqwest::Url) -> Option<Refusal> {
+    let ip: IpAddr = match url.host()? {
+        url::Host::Ipv4(ip) => ip.into(),
+        url::Host::Ipv6(ip) => ip.into(),
+        url::Host::Domain(_) => return None,
+    };
+    refusal(ip, &own_addresses())
 }
 
 const NOT_PUBLIC: &str = "not a public address";
@@ -174,12 +206,21 @@ impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async move {
             let host = name.as_str();
+            let own = own_addresses();
+            let mut refused = None;
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 0))
                 .await?
-                .filter(|a| allowed(a.ip()))
+                .filter(|a| match refusal(a.ip(), &own) {
+                    Some(why) => {
+                        refused.get_or_insert(why);
+                        false
+                    }
+                    None => true,
+                })
                 .collect();
             if addrs.is_empty() {
-                return Err(format!("{host} is {NOT_PUBLIC}").into());
+                let why = refused.unwrap_or(Refusal::NotPublic);
+                return Err(format!("{host} is {why}").into());
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -192,9 +233,9 @@ fn public_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             attempt.error("too many redirects")
-        } else if names_private_address(attempt.url()) {
+        } else if let Some(why) = names_refused_address(attempt.url()) {
             let to = attempt.url().to_string();
-            attempt.error(format!("redirected to {to}, {NOT_PUBLIC}"))
+            attempt.error(format!("redirected to {to}, {why}"))
         } else {
             attempt.follow()
         }
@@ -246,8 +287,12 @@ impl Links {
 
     async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
         let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-        if self.public_only && names_private_address(&parsed) {
-            return Err(format!("{url} is {NOT_PUBLIC}"));
+        if let Some(why) = self
+            .public_only
+            .then(|| names_refused_address(&parsed))
+            .flatten()
+        {
+            return Err(format!("{url} is {why}"));
         }
         let resp = self.http.get(parsed).send().await.map_err(|e| {
             // reqwest's own message stops at "error sending request"; the
@@ -1311,26 +1356,42 @@ mod tests {
 
     #[test]
     fn knows_this_machines_own_addresses() {
-        let own: Vec<IpAddr> = nix::ifaddrs::getifaddrs()
-            .unwrap()
-            .filter_map(|a| a.address)
-            .filter_map(|a| {
-                a.as_sockaddr_in()
-                    .map(|v4| IpAddr::V4(v4.ip()))
-                    .or_else(|| a.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
-            })
-            .collect();
-        assert!(!own.is_empty(), "loopback at least");
-        for ip in &own {
-            assert!(is_own(*ip), "{ip}");
-            assert!(!allowed(*ip), "{ip}");
-            if let IpAddr::V4(v4) = ip {
-                assert!(is_own(IpAddr::V6(v4.to_ipv6_mapped())), "mapped {ip}");
-            }
-        }
+        let own = own_addresses();
+        let listed = own.clone().unwrap();
+        assert!(!listed.is_empty(), "loopback at least");
         // An address no test machine has.
         let elsewhere: IpAddr = "93.184.216.34".parse().unwrap();
-        assert!(!is_own(elsewhere) && allowed(elsewhere));
+        assert_eq!(refusal(elsewhere, &own), None);
+        // Pretend it is this machine's: refused, written either way.
+        let mine = Ok(vec![elsewhere]);
+        assert_eq!(refusal(elsewhere, &mine), Some(Refusal::Own));
+        let IpAddr::V4(v4) = elsewhere else {
+            unreachable!()
+        };
+        let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+        assert_eq!(refusal(mapped, &mine), Some(Refusal::Own));
+        assert_eq!(
+            Refusal::Own.to_string(),
+            "one of this machine's own addresses"
+        );
+        // Private addresses are refused before this machine's are listed.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(refusal(loopback, &own), Some(Refusal::NotPublic));
+    }
+
+    #[test]
+    fn refuses_public_addresses_when_its_own_cant_be_listed() {
+        // As under a systemd sandbox without AF_NETLINK.
+        let unlisted = Err("EAFNOSUPPORT: Address family not supported by protocol".to_owned());
+        let elsewhere: IpAddr = "93.184.216.34".parse().unwrap();
+        let why = refusal(elsewhere, &unlisted).unwrap();
+        assert!(matches!(why, Refusal::Unchecked(_)), "{why:?}");
+        let message = why.to_string();
+        assert!(
+            message.contains("couldn't be listed") && message.contains("EAFNOSUPPORT"),
+            "{message}"
+        );
+        assert!(!message.contains(NOT_PUBLIC), "{message}");
     }
 
     #[tokio::test]

@@ -32,6 +32,14 @@ own releases.
   types in `pressbox-api` (`ErrorResponse`, `PairPending`). Their JSON is
   unchanged.
 
+- `fullText` works under the NixOS module again. The service's sandbox had no
+  netlink, so pressboxd couldn't list the machine's own addresses and refused
+  every article page (and chapters file and transcript) on a public address,
+  logging it as "not a public address". The module now allows `AF_NETLINK`,
+  articles that failed before are tried once more on upgrade, and a refusal
+  says why: not public, one of the machine's own addresses, or unchecked
+  because those couldn't be listed.
+
 ### Desktop client
 
 - `PRESSBOX_SERVER` and `PRESSBOX_TOKEN_FILE` override `client.json`, as they

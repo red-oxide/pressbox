@@ -225,6 +225,13 @@ const MIGRATIONS: &[&str] = &[
     UPDATE sources SET etag = NULL, last_modified = NULL, next_fetch = 0
     WHERE image IS NULL;
     ",
+    // 11: try articles that failed once more. Under the NixOS module's
+    // sandbox, listing the machine's own addresses failed (no netlink), so
+    // every article fetched from a public address was refused and stored
+    // as failed, never to be tried again.
+    r"
+    UPDATE items SET full_content = NULL WHERE full_content = '';
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -2533,6 +2540,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(row, (None, None, 0));
+    }
+
+    #[test]
+    fn migration_11_retries_failed_articles() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &MIGRATIONS[..10] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sources (url) VALUES ('https://news.example/');
+             INSERT INTO items (id, source, guid, title, published, full_content) VALUES
+                 (1, 'https://news.example/', 'failed', 'Failed', 0, ''),
+                 (2, 'https://news.example/', 'kept', 'Kept', 0, '<p>article</p>'),
+                 (3, 'https://news.example/', 'untried', 'Untried', 0, NULL);",
+        )
+        .unwrap();
+        let db = Db::init(conn).unwrap();
+        let rows: Vec<Option<String>> = db
+            .conn
+            .prepare("SELECT full_content FROM items ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, [None, Some("<p>article</p>".to_owned()), None]);
     }
 
     #[test]
