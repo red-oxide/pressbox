@@ -365,6 +365,10 @@ in
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
+          # getifaddrs(): pressboxd lists this machine's own addresses so
+          # links in feeds can't reach it. Without netlink every article
+          # (fullText), chapters file and transcript is refused.
+          "AF_NETLINK"
           "AF_UNIX"
         ];
         RestrictNamespaces = true;
