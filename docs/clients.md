@@ -157,7 +157,7 @@ The player shows up in the system's media controls (MPRIS on Linux, Now Playing
 on macOS), so media keys, headphone buttons and Birdland's bar can play, pause
 and seek it; "next" and "previous" skip 30 seconds forward and 10 back.
 
-Colors are [Birdland](https://github.com/red-oxide/base24-themes), and Birdland
+Colors are [Birdland](https://github.com/red-oxide/twinight), and Birdland
 Light when the system is in light mode.
 
 ### In the Birdland bar
