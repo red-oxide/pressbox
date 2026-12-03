@@ -54,7 +54,8 @@ own releases.
   [nix-wrapper-modules](https://github.com/nix-community/nix-wrapper-modules)
   wrappers (`wrappers.pressbox`, `wrappers.pressbox-iced`, and
   `wrapperModules.*`), with the Home Manager module's settings baked in, for
-  using them without Home Manager.
+  using them without Home Manager. The terminal client's `player` takes a store
+  path, such as `lib.getExe pkgs.mpv`.
 
 - Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
   `.tack/` instead of flake inputs, and `flake.lock` is gone. Flakes using

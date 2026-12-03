@@ -63,7 +63,12 @@ in
   flake = {
     wrapperModules = {
       pressbox =
-        { config, lib, ... }:
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
         {
           imports = [ (client "pressbox") ];
           options.player = lib.mkOption {
@@ -73,8 +78,10 @@ in
             description = "The mpv to play podcasts with. Leave unset to use `mpv` from the `PATH`.";
           };
           # The player has no flag or variable, so it goes in a config file.
+          # writeText, not builtins.toFile: the player is usually a store path,
+          # which toFile refuses.
           config.flags = lib.mkIf (config.player != null) {
-            "--config" = builtins.toFile "client.json" (builtins.toJSON { inherit (config) player; });
+            "--config" = pkgs.writeText "client.json" (builtins.toJSON { inherit (config) player; });
           };
         };
       pressbox-iced = client "pressbox-iced";
@@ -87,15 +94,23 @@ in
   perSystem =
     { pkgs, ... }:
     {
-      checks = lib.mapAttrs' (
-        name: wrapper:
-        lib.nameValuePair "wrapper-${name}" (
-          wrapper.wrap {
+      checks =
+        lib.mapAttrs' (
+          name: wrapper:
+          lib.nameValuePair "wrapper-${name}" (
+            wrapper.wrap {
+              inherit pkgs;
+              server = "https://rss.example.org";
+              tokenFile = "/run/secrets/pressbox-token";
+            }
+          )
+        ) self.wrappers
+        // {
+          # A player from the store, as `lib.getExe pkgs.mpv` gives.
+          wrapper-pressbox-player = self.wrappers.pressbox.wrap {
             inherit pkgs;
-            server = "https://rss.example.org";
-            tokenFile = "/run/secrets/pressbox-token";
-          }
-        )
-      ) self.wrappers;
+            player = lib.getExe pkgs.hello;
+          };
+        };
     };
 }
