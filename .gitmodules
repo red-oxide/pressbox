@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# The website's theme (site/, pressbox.red-oxide.org).
+[submodule "site/themes/rivet"]
+	path = site/themes/rivet
+	url = https://github.com/red-oxide/rivet.git
