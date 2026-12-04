@@ -19,7 +19,6 @@ SPDX-License-Identifier: GPL-3.0-only
             {%- for step in section.pages %}
                 <li class="post">
                     <h2 class="post-title">
-                        <span class="guide-step-number">{{ loop.index }}.</span>
                         <a href="{{ step.permalink }}">{{ step.title }}</a>
                     </h2>
                     {%- if step.description %}

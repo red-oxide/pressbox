@@ -11,11 +11,6 @@
   font-size: 0.875rem;
 }
 
-.guide-list .guide-step-number {
-  margin-right: 0.5rem;
-  font-size: inherit;
-}
-
 .guide-steps {
   display: flex;
   flex-wrap: wrap;
@@ -61,7 +56,7 @@
 .screenshot-placeholder {
   display: grid;
   place-items: center;
-  aspect-ratio: 16 / 10;
+  aspect-ratio: 2 / 1;
   border: 2px dashed var(--background-highlight);
   border-radius: var(--border-radius);
   background: var(--background-secondary);
