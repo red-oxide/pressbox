@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: CC-BY-SA-4.0
+-->
+<!-- pressbox: home plate (in true proportions: square-cornered top half,
+     45° edges to the point), filled, holding the day's headlines, which
+     taper with it. Birdland colors: cream plate, Orioles oranges, black
+     field. The same artwork as pressbox-darwin's app icon. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">pressbox</title>
+  <rect width="256" height="256" rx="56" fill="#0b0b0b"/>
+  <path d="M53 53 H203 V129 L128 204 L53 129 Z" fill="#e5dfd2" stroke="#e5dfd2" stroke-width="10" stroke-linejoin="round"/>
+  <g fill="none" stroke-linecap="round" stroke-width="14">
+    <path d="M88 98 H168" stroke="#ff7a1a"/>
+    <path d="M98 125 H158" stroke="#ff7a1a"/>
+    <path d="M112 152 H144" stroke="#df4601"/>
+  </g>
+</svg>

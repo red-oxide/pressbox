@@ -47,6 +47,11 @@ own releases.
 
 ### Project
 
+- A website at [pressbox.red-oxide.org](https://pressbox.red-oxide.org), built
+  from `site/` with Zola and the rivet theme: a guide from installing the server
+  to setting up each client, with screenshots to come, and reference pages
+  rendered from `docs/`. `just site-serve` previews it.
+
 - devfmt only formats Nix, shell, just, TOML, Markdown, JSON and YAML unless
   told otherwise, so `nix/treefmt.nix` turns on Rust.
 

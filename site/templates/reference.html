@@ -1,0 +1,58 @@
+{#-
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: GPL-3.0-only
+-#}
+{#-
+    A reference page rendered from one of the repository's docs/*.md files,
+    fetched from GitHub at build time so docs/ stays the only copy:
+
+        [extra]
+        source = "docs/api.md"                      # path in red-oxide/pressbox
+        links = { "./pairing.md" = "@/guide/pairing.md" }
+
+    The doc's first "## " heading becomes the page's title, links named in
+    `links` are rewritten (an "@/" target becomes this site's page), and other
+    "./" links point at the file on GitHub.
+-#}
+{% extends "base.html" %}
+{% block title %}{{ page.title }} · {{ config.title }}{% endblock title %}
+{% block description %}{{ page.description | default(value=config.description) }}{% endblock description %}
+{% block content %}
+    {%- set repo = "https://github.com/red-oxide/pressbox" %}
+    {%- set url = "https://raw.githubusercontent.com/red-oxide/pressbox/master/" ~ page.extra.source %}
+    {%- set md = load_data(url=url, format="plain", required=false) %}
+    <article class="page">
+        {%- if md %}
+            {#- Promote the doc's "## Title" to the page's h1. -#}
+            {%- set parts = md | split(pat="\n## ") %}
+            {%- set title = parts[1] | split(pat="\n") | first %}
+            {%- set lines = parts[1] | split(pat="\n") %}
+            {%- set rest = "\n## " ~ (parts[2:] | join(sep="\n## ")) if parts | length > 2 else "" %}
+            {%- set body = (lines[1:] | join(sep="\n")) ~ rest %}
+            {%- for from, to in page.extra.links | default(value={}) %}
+                {%- set_global body = body | replace(from="](" ~ from ~ ")", to="](" ~ (get_url(path=to) if to is starting_with(pat="@/") else to) ~ ")") %}
+            {%- endfor %}
+            {%- set body = body | replace(from="](./", to="](" ~ repo ~ "/blob/master/docs/") %}
+            <header>
+                <h1>{{ title }}</h1>
+            </header>
+            <div class="content">
+                {{ page.content | safe }}
+                {{ body | markdown | safe }}
+            </div>
+            <p class="meta">
+                From <a href="{{ repo }}/blob/master/{{ page.extra.source }}">{{ page.extra.source }}</a>
+                in the pressbox repository.
+            </p>
+        {%- else %}
+            <header>
+                <h1>{{ page.title }}</h1>
+            </header>
+            <p>
+                Couldn't load this page's source; read
+                <a href="{{ repo }}/blob/master/{{ page.extra.source }}">{{ page.extra.source }}</a>
+                on GitHub.
+            </p>
+        {%- endif %}
+    </article>
+{% endblock content %}

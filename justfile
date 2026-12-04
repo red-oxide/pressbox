@@ -141,3 +141,22 @@ release:
 clean:
     {{ cargo }} clean
     rm -f result result-*
+    rm -rf site/public
+
+# The website (site/, pressbox.red-oxide.org) builds with the Zola in the
+# `site` dev shell; CI checks it is the version Cloudflare Pages builds with.
+zola := "nix develop .#site --command zola --root site"
+
+# Serve the website at http://127.0.0.1:1111, rebuilding on changes
+site-serve:
+    git submodule update --init site/themes/rivet
+    {{ zola }} serve
+
+# Build the website into site/public
+site-build:
+    git submodule update --init site/themes/rivet
+    {{ zola }} build
+
+# Pull the newest rivet into site/themes/rivet (commit the result)
+site-update-rivet:
+    git submodule update --init --remote site/themes/rivet
