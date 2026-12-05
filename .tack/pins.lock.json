@@ -28,9 +28,9 @@
     "type": "github",
     "owner": "nix-community",
     "repo": "fenix",
-    "rev": "188b3e721ce8385991be5e9f69f7f47b3ca4e8c2",
-    "narHash": "sha256-rghpZoX1QzyTLvqeTvpV+Jd/3SrFhipPjMGkPeqfRlI=",
-    "lastModified": 1796280232,
+    "rev": "230493e5919b9cd4d5f422972ed82b336e54012e",
+    "narHash": "sha256-BQMMgsXafB1zGeo4ewrupIBeywoAOIYPHa90LmtxuWo=",
+    "lastModified": 1796394809,
     "public": true
   },
   "nix-wrapper-modules": {
