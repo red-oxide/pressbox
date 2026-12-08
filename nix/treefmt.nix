@@ -6,5 +6,8 @@
 _: {
   perSystem.treefmt.devfmt = {
     rust.enable = true;
+    # The website's Zola templates and stylesheet (site/).
+    css.enable = true;
+    html.enable = true;
   };
 }

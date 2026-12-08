@@ -1,0 +1,39 @@
+{#-
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: GPL-3.0-only
+-#}
+{#-
+    A step of the guide: rivet's page, with "Step N of M" above the title and
+    links to the steps before and after it (the guide section sorts by weight).
+-#}
+{% extends "base.html" %}
+{% block title %}{{ page.title }} · {{ config.title }}{% endblock title %}
+{% block description %}{{ page.description | default(value=config.description) }}{% endblock description %}
+{% block content %}
+    {%- set guide_path = page.ancestors | last %}
+    {%- set guide = get_section(path=guide_path) %}
+    <article class="page guide-step">
+        <header>
+            {%- for step in guide.pages %}
+                {%- if step.path == page.path %}
+                    <p class="guide-step-number">Step {{ loop.index }} of {{ guide.pages | length }}</p>
+                {%- endif %}
+            {%- endfor %}
+            <h1>{{ page.title }}</h1>
+            {%- if page.description %}
+                <p class="hero-subtitle">{{ page.description }}</p>
+            {%- endif %}
+        </header>
+        <div class="content">{{ page.content | safe }}</div>
+        <nav class="guide-steps" aria-label="Guide steps">
+            {%- if page.lower %}
+                <a class="guide-prev" rel="prev" href="{{ page.lower.permalink }}">← {{ page.lower.title }}</a>
+            {%- else %}
+                <a class="guide-prev" href="{{ guide.permalink }}">← {{ guide.title }}</a>
+            {%- endif %}
+            {%- if page.higher %}
+                <a class="guide-next" rel="next" href="{{ page.higher.permalink }}">{{ page.higher.title }} →</a>
+            {%- endif %}
+        </nav>
+    </article>
+{% endblock content %}
