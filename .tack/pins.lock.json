@@ -19,18 +19,18 @@
     "type": "github",
     "owner": "red-oxide",
     "repo": "devfmt",
-    "rev": "c66ac58d424e6d152cad263c4a5b43772a9efb9b",
-    "narHash": "sha256-lxDCo2aI1AOalm/A1RK8nnxLAZ9EFQobg9Lysmp9/u0=",
-    "lastModified": 1796814047,
+    "rev": "36575069c163d5c2079fc783638371300e3ea715",
+    "narHash": "sha256-uiLdI4xGh9DIcW37nhpjTpK6cpxm75c+NbvlYhUJQbU=",
+    "lastModified": 1796912102,
     "public": true
   },
   "fenix": {
     "type": "github",
     "owner": "nix-community",
     "repo": "fenix",
-    "rev": "ede7beb86fc1342d2d268cff54ca39b382058e11",
-    "narHash": "sha256-fsHtWGlzD4cx1wy2cyavo0f1/ZEitjp9VJBNIRedrRw=",
-    "lastModified": 1796752607,
+    "rev": "c7cbd0843bb781ce7dd246241b030e87b2331a54",
+    "narHash": "sha256-sz/IVfFG4pbViSw7UQ07py1tynsW2caK4wpML25m3Uw=",
+    "lastModified": 1796847597,
     "public": true
   },
   "nix-wrapper-modules": {
