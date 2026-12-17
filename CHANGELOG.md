@@ -20,6 +20,11 @@ own releases.
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649 (deserializing a `RawValue` from
+  a map skipped JSON validation).
+
 ### Server
 
 - An OpenAPI 3.1 description of the HTTP API, built from the routes and the
