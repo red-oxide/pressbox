@@ -66,6 +66,11 @@ own releases.
 
 ### Project
 
+- `just demo` (`demo/demo.py`) runs pressboxd against made-up feeds (news, a
+  blog and a podcast with chapters and a transcript), with a throwaway database
+  and the static token `demo-token`, so screenshots and client testing show no
+  one's real subscriptions.
+
 - A website at [pressbox.red-oxide.org](https://pressbox.red-oxide.org), built
   from `site/` with Zola and the rivet theme: a guide from installing the server
   to setting up each client, with screenshots to come, and reference pages
