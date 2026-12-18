@@ -9,5 +9,7 @@ _: {
     # The website's Zola templates and stylesheet (site/).
     css.enable = true;
     html.enable = true;
+    # demo/demo.py.
+    python.enable = true;
   };
 }

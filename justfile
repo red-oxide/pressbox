@@ -147,6 +147,11 @@ clean:
 # `site` dev shell; CI checks it is the version Cloudflare Pages builds with.
 zola := "nix develop .#site --command zola --root site"
 
+# Run a demo server with made-up feeds on http://127.0.0.1:8470 (token `demo-token`), for screenshots
+demo:
+    {{ cargo }} build -p pressboxd
+    python3 demo/demo.py target/debug/pressboxd
+
 # Serve the website at http://127.0.0.1:1111, rebuilding on changes
 site-serve:
     git submodule update --init site/themes/rivet
