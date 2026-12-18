@@ -29,6 +29,7 @@ import time
 import urllib.request
 import zlib
 from email.utils import format_datetime
+from typing import ClassVar
 from xml.sax.saxutils import escape
 
 FEEDS_PORT = 8471
@@ -51,9 +52,11 @@ def png(size: int, top: tuple, bottom: tuple) -> bytes:
         rows.append(0)
         for x in range(size):
             rows.extend(top if x + y < size else bottom)
+
     def chunk(kind: bytes, data: bytes) -> bytes:
         body = kind + data
         return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
     header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
     return (
         b"\x89PNG\r\n\x1a\n"
@@ -93,26 +96,34 @@ BOX_SCORE = [
     (
         3,
         "Rotation set for the opening homestand",
-        "The manager named his five starters on Tuesday, with the young left-hander "
-        "slotted fourth after a spring of strikeouts and few walks.",
+        (
+            "The manager named his five starters on Tuesday, with the young left-hander "
+            "slotted fourth after a spring of strikeouts and few walks."
+        ),
     ),
     (
         9,
         "Minor-league report: the double-A club's hot start",
-        "Twelve wins in fifteen games, built on a bullpen that has allowed four runs in "
-        "its last forty innings.",
+        (
+            "Twelve wins in fifteen games, built on a bullpen that has allowed four runs in "
+            "its last forty innings."
+        ),
     ),
     (
         20,
         "Why the shift rules changed how infielders train",
-        "Coaches say range drills replaced positioning charts, and the numbers on balls "
-        "in play back them up.",
+        (
+            "Coaches say range drills replaced positioning charts, and the numbers on balls "
+            "in play back them up."
+        ),
     ),
     (
         30,
         "Ballpark food, ranked by the people who sell it",
-        "Vendors on the upper deck agree on the crab fries, and disagree on everything "
-        "else.",
+        (
+            "Vendors on the upper deck agree on the crab fries, and disagree on everything "
+            "else."
+        ),
     ),
     (
         52,
@@ -125,14 +136,18 @@ LAB_NOTES = [
     (
         5,
         "Declaring a home server in one flake",
-        "Every service, its secrets and its backups in one place, and what changed when "
-        "the old shell scripts went away.",
+        (
+            "Every service, its secrets and its backups in one place, and what changed when "
+            "the old shell scripts went away."
+        ),
     ),
     (
         26,
         "A week with a tiling Wayland compositor",
-        "Scrolling columns instead of a grid took two days to get used to, and then it "
-        "was hard to go back.",
+        (
+            "Scrolling columns instead of a grid took two days to get used to, and then it "
+            "was hard to go back."
+        ),
     ),
     (
         74,
@@ -145,8 +160,10 @@ EPISODES = [
     (
         2,
         "Episode 42: Building a bullpen",
-        "How front offices find relievers, and why so many come from other teams' "
-        "rotations.",
+        (
+            "How front offices find relievers, and why so many come from other teams' "
+            "rotations."
+        ),
     ),
     (
         50,
@@ -164,17 +181,23 @@ EPISODES = [
 def article_html(summary: str) -> str:
     paragraphs = [
         summary,
-        "This is sample text from the pressbox demo server. Every feed here is made up, "
-        "so the screenshots show what the apps look like without anyone's real "
-        "subscriptions.",
-        "Items have a title, a summary and full text, like most feeds. Mark them read, "
-        "star the ones to keep, or search them from any client: the state is the same "
-        "everywhere.",
+        (
+            "This is sample text from the pressbox demo server. Every feed here is made up, "
+            "so the screenshots show what the apps look like without anyone's real "
+            "subscriptions."
+        ),
+        (
+            "Items have a title, a summary and full text, like most feeds. Mark them read, "
+            "star the ones to keep, or search them from any client: the state is the same "
+            "everywhere."
+        ),
     ]
     return "".join(f"<p>{escape(p)}</p>" for p in paragraphs)
 
 
-def rss(slug: str, title: str, link: str, description: str, items: list, podcast=False) -> str:
+def rss(
+    slug: str, title: str, link: str, description: str, items: list, podcast=False
+) -> str:
     entries = []
     for n, (hours, item_title, summary) in enumerate(items):
         guid = f"{slug}-{len(items) - n}"
@@ -205,7 +228,11 @@ def rss(slug: str, title: str, link: str, description: str, items: list, podcast
         f"<channel><title>{escape(title)}</title><link>{link}</link>"
         f"<description>{escape(description)}</description>"
         f"<image><url>{BASE}/art/{slug}.png</url><title>{escape(title)}</title><link>{link}</link></image>"
-        + (f'<itunes:image href="{BASE}/art/{slug}.png"/><podcast:medium>podcast</podcast:medium>' if podcast else "")
+        + (
+            f'<itunes:image href="{BASE}/art/{slug}.png"/><podcast:medium>podcast</podcast:medium>'
+            if podcast
+            else ""
+        )
         + "".join(entries)
         + "</channel></rss>"
     )
@@ -223,7 +250,10 @@ TRANSCRIPT = [
     ("Host", "Welcome back to The Bullpen. Today it's all about relievers."),
     ("Guest", "Thanks for having me. It's my favorite part of a roster to build."),
     ("Host", "So where do most of them come from these days?"),
-    ("Guest", "Other teams' rotations, mostly. A starter with two good pitches can be a great reliever."),
+    (
+        "Guest",
+        "Other teams' rotations, mostly. A starter with two good pitches can be a great reliever.",
+    ),
     ("Host", "And the third pitch never shows up?"),
     ("Guest", "Exactly. In one inning, you don't need it."),
 ]
@@ -232,6 +262,7 @@ TRANSCRIPT = [
 def vtt() -> str:
     def stamp(s: int) -> str:
         return f"00:{s // 60:02}:{s % 60:02}.000"
+
     cues = []
     for i, (speaker, text) in enumerate(TRANSCRIPT):
         start = 3 + i * 8
@@ -243,25 +274,44 @@ def routes() -> dict:
     files = {
         "/box-score.xml": (
             "application/rss+xml",
-            rss("box-score", "Box Score Daily", "https://example.org/box-score/",
-                "Baseball news, every morning.", BOX_SCORE),
+            rss(
+                "box-score",
+                "Box Score Daily",
+                "https://example.org/box-score/",
+                "Baseball news, every morning.",
+                BOX_SCORE,
+            ),
         ),
         "/lab-notes.xml": (
             "application/rss+xml",
-            rss("lab-notes", "Lab Notes", "https://example.org/lab-notes/",
-                "Notes from a home lab.", LAB_NOTES),
+            rss(
+                "lab-notes",
+                "Lab Notes",
+                "https://example.org/lab-notes/",
+                "Notes from a home lab.",
+                LAB_NOTES,
+            ),
         ),
         "/bullpen.xml": (
             "application/rss+xml",
-            rss("bullpen", "The Bullpen", "https://example.org/bullpen/",
-                "A podcast about baseball's relief pitchers.", EPISODES, podcast=True),
+            rss(
+                "bullpen",
+                "The Bullpen",
+                "https://example.org/bullpen/",
+                "A podcast about baseball's relief pitchers.",
+                EPISODES,
+                podcast=True,
+            ),
         ),
     }
     for slug, (top, bottom) in ART.items():
         files[f"/art/{slug}.png"] = ("image/png", png(256, top, bottom))
     audio = wav(EPISODE_SECONDS)
     chapters = json.dumps(
-        {"version": "1.2.0", "chapters": [{"startTime": s, "title": t} for s, t in CHAPTERS]}
+        {
+            "version": "1.2.0",
+            "chapters": [{"startTime": s, "title": t} for s, t in CHAPTERS],
+        }
     )
     for number in (40, 41, 42):
         files[f"/audio/{number}.wav"] = ("audio/wav", audio)
@@ -274,12 +324,12 @@ def routes() -> dict:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    files: dict = {}
+    files: ClassVar[dict] = {}
 
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         self.respond(body=True)
 
-    def do_HEAD(self):  # noqa: N802
+    def do_HEAD(self):
         self.respond(body=False)
 
     def respond(self, body: bool):
@@ -365,8 +415,12 @@ def wait_until_fetched(server: subprocess.Popen, timeout: float = 60) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("pressboxd", nargs="?", default=shutil.which("pressboxd"),
-                        help="the pressboxd binary (default: from PATH)")
+    parser.add_argument(
+        "pressboxd",
+        nargs="?",
+        default=shutil.which("pressboxd"),
+        help="the pressboxd binary (default: from PATH)",
+    )
     args = parser.parse_args()
     if not args.pressboxd:
         sys.exit("pressboxd not found: pass its path")
