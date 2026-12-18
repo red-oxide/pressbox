@@ -20,6 +20,13 @@ own releases.
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649 (deserializing a `RawValue` from
+  a map skipped JSON validation).
+- serde 1.0.230 and owned_ttf_parser 0.25.3 (with ab_glyph 0.2.33, which
+  builds against it), replacing yanked releases.
+
 ### Server
 
 - An OpenAPI 3.1 description of the HTTP API, built from the routes and the
