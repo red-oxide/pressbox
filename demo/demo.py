@@ -342,7 +342,7 @@ def config(directory: str) -> str:
     return path
 
 
-def wait_until_fetched(timeout: float = 60) -> None:
+def wait_until_fetched(server: subprocess.Popen, timeout: float = 60) -> None:
     """Until pressboxd is up and has items from every feed."""
     request = urllib.request.Request(
         f"http://127.0.0.1:{SERVER_PORT}/api/v1/feeds",
@@ -350,6 +350,8 @@ def wait_until_fetched(timeout: float = 60) -> None:
     )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if server.poll() is not None:
+            sys.exit(f"pressboxd exited ({server.returncode})")
         try:
             with urllib.request.urlopen(request, timeout=2) as response:
                 feeds = json.load(response)
@@ -373,11 +375,12 @@ def main() -> None:
     feeds = http.server.ThreadingHTTPServer(("127.0.0.1", FEEDS_PORT), Handler)
     threading.Thread(target=feeds.serve_forever, daemon=True).start()
 
-    with tempfile.TemporaryDirectory(prefix="pressbox-demo-") as directory:
+    # Under /tmp: macOS's $TMPDIR is too long a path for the control socket.
+    with tempfile.TemporaryDirectory(prefix="pressbox-demo-", dir="/tmp") as directory:
         server = subprocess.Popen([args.pressboxd, "--config", config(directory)])
         signal.signal(signal.SIGTERM, lambda *_: server.terminate())
         try:
-            wait_until_fetched()
+            wait_until_fetched(server)
             print(
                 f"pressbox demo: http://127.0.0.1:{SERVER_PORT}, token {TOKEN}",
                 flush=True,
