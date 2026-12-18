@@ -36,7 +36,7 @@ FEEDS_PORT = 8471
 SERVER_PORT = 8470
 TOKEN = "demo-token"
 BASE = f"http://127.0.0.1:{FEEDS_PORT}"
-NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+NOW = dt.datetime.now(dt.UTC).replace(microsecond=0)
 
 
 def ago(hours: float) -> str:
