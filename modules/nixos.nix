@@ -88,6 +88,7 @@ let
     refresh_interval = cfg.refreshInterval;
     max_items_per_feed = cfg.maxItemsPerFeed;
     behind_proxy = cfg.behindProxy;
+    inherit (cfg) pairing;
     fetch_private_addresses = cfg.fetchPrivateAddresses;
     feeds = toFeedSettings cfg.feeds;
     users = lib.mapAttrs (_: user: {
@@ -95,7 +96,8 @@ let
       feeds = toFeedSettings user.feeds;
     }) cfg.users;
   }
-  // lib.optionalAttrs (cfg.maxAgeDays != null) { max_age_days = cfg.maxAgeDays; };
+  // lib.optionalAttrs (cfg.maxAgeDays != null) { max_age_days = cfg.maxAgeDays; }
+  // lib.optionalAttrs (cfg.tokenUser != null) { token_user = cfg.tokenUser; };
 
   rawConfig = (pkgs.formats.toml { }).generate "pressbox-unchecked.toml" settings;
 
@@ -202,6 +204,29 @@ in
         systemd's LoadCredential, so it can stay readable by root only.
         Normally you pair each client instead (`pressboxctl approve`), and
         leave this unset.
+      '';
+    };
+
+    tokenUser = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "demo";
+      description = ''
+        The user the `tokenFile` token signs in as, which must be one of
+        `users` (or `default` when there are none). Null is the first admin.
+        Pointing it at a non-admin user lets the token be shared, for a demo
+        say, without handing out admin rights.
+      '';
+    };
+
+    pairing = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Whether new devices may ask to pair. Turned off, `POST /api/v1/pair`
+        answers 403 "pairing is turned off on this server", and devices get in
+        only with a token from `pressboxctl add-device` or the `tokenFile`
+        token. Devices already paired keep working.
       '';
     };
 

@@ -108,7 +108,9 @@ clients until they unstar them. Adding it back resumes it.
 | `watchdogSec` | `60` | 0 turns the watchdog off |
 | `socketActivation` | `false` | Feeds refresh only once the first client connects |
 | `users` | `{}` | `<name>.admin`, `<name>.feeds`; see [Users](#users) |
-| `tokenFile` | `null` | Optional static token; acts as the first admin |
+| `tokenFile` | `null` | Optional static token; acts as `tokenUser` |
+| `tokenUser` | `null` | The user the static token signs in as; null is the first admin |
+| `pairing` | `true` | Let new devices ask to pair; see [Pairing](./pairing.md) |
 | `configFile` | read-only | The generated `pressbox.toml`, for inspection |
 
 For the Apple app, serve pressbox over HTTPS. iOS only allows plain HTTP to

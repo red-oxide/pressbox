@@ -1206,14 +1206,22 @@ impl Db {
             .optional()?)
     }
 
-    /// Who the static token acts as: the first admin by name, else the
-    /// first user.
-    pub fn static_token_user(&self) -> Result<Option<AuthUser>> {
-        Ok(self
-            .conn
-            .prepare_cached("SELECT id, name, admin FROM users ORDER BY admin DESC, name LIMIT 1")?
-            .query_row([], user_from_row)
-            .optional()?)
+    /// Who the static token acts as: the user named by `token_user`, or
+    /// without one, the first admin by name, else the first user.
+    pub fn static_token_user(&self, name: Option<&str>) -> Result<Option<AuthUser>> {
+        let user = match name {
+            Some(name) => self
+                .conn
+                .prepare_cached("SELECT id, name, admin FROM users WHERE name = ?1")?
+                .query_row([name], user_from_row),
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT id, name, admin FROM users ORDER BY admin DESC, name LIMIT 1",
+                )?
+                .query_row([], user_from_row),
+        };
+        Ok(user.optional()?)
     }
 
     /// The only user, if there is exactly one.
@@ -1822,7 +1830,7 @@ mod tests {
         assert_eq!((users[0].name.as_str(), users[0].admin), ("default", true));
         let only = db.only_user().unwrap().unwrap();
         assert_eq!(db.feeds(only.id).unwrap()[0].id, "a");
-        assert_eq!(db.static_token_user().unwrap().unwrap().name, "default");
+        assert_eq!(db.static_token_user(None).unwrap().unwrap().name, "default");
     }
 
     #[test]
@@ -2147,7 +2155,10 @@ mod tests {
         );
         assert!(db.remove_device("phone").unwrap());
         assert!(!db.remove_device("phone").unwrap());
-        assert_eq!(db.static_token_user().unwrap().unwrap().name, "chris");
+        assert_eq!(db.static_token_user(None).unwrap().unwrap().name, "chris");
+        let anna = db.static_token_user(Some("anna")).unwrap().unwrap();
+        assert_eq!((anna.name.as_str(), anna.admin), ("anna", false));
+        assert!(db.static_token_user(Some("nobody")).unwrap().is_none());
         assert!(db.only_user().unwrap().is_none());
         let users = db.users().unwrap();
         assert_eq!(

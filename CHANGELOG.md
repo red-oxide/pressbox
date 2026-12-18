@@ -34,6 +34,13 @@ own releases.
 
 ### Server
 
+- `tokenUser` (`token_user`) picks the user the static token signs in as, so it
+  can be shared without admin rights; unset, it is still the first admin, and
+  a name that isn't a user fails the configuration check. `pairing = false`
+  turns off new pairing requests: `POST /api/v1/pair` answers 403 "pairing is
+  turned off on this server", and devices get in with `pressboxctl add-device`
+  or the static token.
+
 - An OpenAPI 3.1 description of the HTTP API, built from the routes and the
   `pressbox-api` types, served at `GET /api/v1/openapi.json` (no token needed)
   and checked in as `docs/openapi.json`, so the Swift and Kotlin clients can be

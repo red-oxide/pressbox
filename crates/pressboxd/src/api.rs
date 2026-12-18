@@ -199,7 +199,10 @@ async fn auth(State(state): State<Arc<AppState>>, mut req: Request, next: Next) 
     // Looked up on the read pool; the writer is only needed, at most once a
     // minute per device, to record when it was last seen.
     let user = if static_ok {
-        state.read(|db| db.static_token_user()).await
+        let name = state.token_user.clone();
+        state
+            .read(move |db| db.static_token_user(name.as_deref()))
+            .await
     } else {
         let hash = hash_token(given);
         let lookup = hash.clone();
@@ -693,6 +696,7 @@ fn client_key(ip: IpAddr) -> String {
     responses(
         (status = 201, body = PairStart),
         (status = 400, description = "An invalid name", body = ErrorResponse),
+        (status = 403, description = "Pairing is turned off on this server", body = ErrorResponse),
         (status = 429, description = "Too many pairings are waiting", body = ErrorResponse),
     ),
 )]
@@ -702,6 +706,9 @@ async fn pair_start(
     headers: axum::http::HeaderMap,
     Json(req): Json<PairRequest>,
 ) -> ApiResult<(StatusCode, Json<PairStart>)> {
+    if !state.pairing {
+        return Err(ApiError::Forbidden("pairing is turned off on this server"));
+    }
     let client = client_address(&state, &headers, peer.map(|Extension(ConnectInfo(p))| p));
     match state.pairings.start(&req.name, &client, now()) {
         Ok(start) => {
@@ -1473,6 +1480,35 @@ mod tests {
         assert_eq!(s.pairings.count(now()), 1, "still waiting");
         let (status, _) = call(&s, "DELETE", &uri, None, Some(&chris)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(s.pairings.count(now()), 0);
+    }
+
+    #[tokio::test]
+    async fn the_static_token_user_and_pairing_off() {
+        let config = Config::parse(
+            "token_user = \"anna\"\npairing = false\n[users.chris]\nadmin = true\n[users.anna]",
+        )
+        .unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        db.sync(&config).unwrap();
+        let mut state = AppState::new(db, Some("static".into()), 500).unwrap();
+        state.token_user.clone_from(&config.token_user);
+        state.pairing = config.pairing;
+        let s = Arc::new(state);
+
+        let (status, body) = call(&s, "GET", "/api/v1/me", None, Some("static")).await;
+        assert_eq!(status, StatusCode::OK);
+        let me: Me = serde_json::from_str(&body).unwrap();
+        assert_eq!((me.user.as_str(), me.admin), ("anna", false));
+
+        let (status, body) = call(&s, "POST", "/api/v1/pair", Some(r#"{"name":"x"}"#), None).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"pairing is turned off on this server"}"#
+            )
+        );
         assert_eq!(s.pairings.count(now()), 0);
     }
 

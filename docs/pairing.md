@@ -31,3 +31,8 @@ shows, never by its name. Only admins can deny a request. Requests are limited:
 `tailscale serve`, every request comes from the proxy; set `behindProxy = true`
 so the address the proxy puts in `X-Forwarded-For` counts instead. Leave it off
 otherwise, since clients could then send any address they like.
+
+To stop new requests altogether, a server reachable from the internet say, set
+`pairing = false`. Pairing requests then get a 403 ("pairing is turned off on
+this server"), devices already paired keep working, and new ones get in with a
+token from `pressboxctl add-device`.

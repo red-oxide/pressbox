@@ -26,10 +26,18 @@ pub struct Config {
     /// stay). Unset keeps them until `max_items_per_feed` pushes them out.
     #[serde(default)]
     pub max_age_days: Option<u32>,
-    /// File holding an optional static token, accepted as the first admin
-    /// user. If unset, the systemd credential `token` is used when present.
+    /// File holding an optional static token, accepted as `token_user`. If
+    /// unset, the systemd credential `token` is used when present.
     #[serde(default)]
     pub token_file: Option<PathBuf>,
+    /// The user the static token signs in as. Unset, it is the first admin
+    /// (or, with no admins, the first user by name).
+    #[serde(default)]
+    pub token_user: Option<String>,
+    /// Whether new devices may ask to pair (`POST /api/v1/pair`). Off, they
+    /// get in only through `pressboxctl add-device` or the static token.
+    #[serde(default = "default_pairing")]
+    pub pairing: bool,
     /// Unix socket for `pressboxctl`. Defaults to `$RUNTIME_DIRECTORY/control.sock`
     /// under systemd, otherwise `pressbox.sock` next to the database.
     #[serde(default)]
@@ -107,6 +115,9 @@ fn default_refresh_interval() -> u64 {
 fn default_max_items() -> u32 {
     500
 }
+const fn default_pairing() -> bool {
+    true
+}
 
 impl Config {
     pub fn load(path: &std::path::Path) -> Result<Self> {
@@ -140,6 +151,11 @@ impl Config {
             if let Some(id) = user.feeds.keys().find(|id| self.feeds.contains_key(*id)) {
                 bail!("user {name}: feed {id} is also a shared feed; rename one of them");
             }
+        }
+        if let Some(name) = &self.token_user
+            && !self.users().contains_key(name)
+        {
+            bail!("token_user {name:?} is not a user");
         }
         for (name, user) in self.users() {
             let mut urls = std::collections::HashMap::new();
@@ -292,6 +308,22 @@ mod tests {
         assert_eq!(config.listen, default_listen());
         assert_eq!(config.refresh_interval, 1800);
         assert!(config.feeds.is_empty());
+        assert!(config.pairing, "pairing is on unless turned off");
+        assert_eq!(config.token_user, None);
+    }
+
+    #[test]
+    fn token_user_must_be_a_user() {
+        let config = Config::parse(
+            "token_user = \"demo\"\npairing = false\n[users.chris]\nadmin = true\n[users.demo]",
+        )
+        .unwrap();
+        assert_eq!(config.token_user.as_deref(), Some("demo"));
+        assert!(!config.pairing);
+        let error = Config::parse("token_user = \"nobody\"\n[users.chris]").unwrap_err();
+        assert_eq!(error.to_string(), "token_user \"nobody\" is not a user");
+        // With no users declared there is still the implicit one.
+        assert!(Config::parse(&format!("token_user = {DEFAULT_USER:?}")).is_ok());
     }
 
     #[test]

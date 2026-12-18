@@ -55,6 +55,10 @@ pub struct AppState {
     links: fetch::Links,
     /// The static token from `token_file` or the systemd credential.
     token: Option<String>,
+    /// Who the static token signs in as; `None` is the first admin.
+    token_user: Option<String>,
+    /// Whether `POST /api/v1/pair` takes new pairing requests.
+    pairing: bool,
     refresh: Notify,
     max_items_per_feed: u32,
     /// Items published longer ago than this are removed (unless starred).
@@ -82,6 +86,8 @@ impl AppState {
             http: fetch::client()?,
             links: fetch::Links::public()?,
             token,
+            token_user: None,
+            pairing: true,
             refresh: Notify::new(),
             max_items_per_feed,
             max_age_days: None,
@@ -233,6 +239,8 @@ impl Server {
             .with_readers(&config.database, READERS)?;
         state.backup_dir = config.backup_dir();
         state.behind_proxy = config.behind_proxy;
+        state.token_user.clone_from(&config.token_user);
+        state.pairing = config.pairing;
         if config.fetch_private_addresses {
             state.links = fetch::Links::unrestricted(state.http.clone());
         }
