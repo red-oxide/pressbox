@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Builds the website (site/), which Cloudflare Pages deploys to
+# pressbox.red-oxide.org from master. Its reference pages load docs/*.md from
+# master on GitHub at build time, so docs changes are included too.
+name: Site
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "nix/site.nix"
+      - ".gitmodules"
+      - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "nix/site.nix"
+      - ".gitmodules"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      # Cloudflare Pages builds with the Zola in its ZOLA_VERSION setting, and
+      # `just site-build` with nixpkgs' Zola. extra.zola_version in
+      # site/zola.toml records the one both should use: when nixpkgs moves on,
+      # update it and ZOLA_VERSION.
+      - name: Check the Zola version
+        run: |
+          want=$(nix eval --raw --impure --expr \
+            '(builtins.fromTOML (builtins.readFile ./site/zola.toml)).extra.zola_version')
+          have=$(nix develop .#site --command zola --version | awk '{ print $2 }')
+          if [ "$have" != "$want" ]; then
+            echo "::error::nixpkgs has Zola $have but site/zola.toml says $want." \
+              "Set extra.zola_version and Cloudflare's ZOLA_VERSION to $have."
+            exit 1
+          fi
+          echo "Zola $have"
+
+      - name: Build the site
+        run: nix develop .#site --command zola --root site build
+
+      - name: Check links
+        run: nix develop .#site --command zola --root site check --skip-external-links

@@ -43,6 +43,9 @@ NixOS config ──▶ pressbox.toml ──▶ pressboxd ──▶ SQLite (items
 
 ## Documentation
 
+[pressbox.red-oxide.org](https://pressbox.red-oxide.org) walks through
+installing the server and setting up each client. The same reference is here:
+
 - [Server (NixOS)](./docs/server.md): installing, feeds, users, options, how
   feeds are fetched, systemd
 - [Pairing devices](./docs/pairing.md): giving each client its own token

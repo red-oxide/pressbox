@@ -24,3 +24,9 @@ SPDX-FileCopyrightText  = "The tack contributors <https://github.com/manic-syste
 SPDX-License-Identifier = "EUPL-1.2"
 path                    = ".tack/default.nix"
 precedence              = "aggregate"
+
+# The logo rendered to PNG and ICO for the website.
+[[annotations]]
+SPDX-FileCopyrightText  = "2026 Chris Palmer <chris@red-oxide.org>"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+path                    = ["site/static/*.png", "site/static/favicon.ico"]

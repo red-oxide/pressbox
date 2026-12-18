@@ -19,6 +19,10 @@ Instructions for coding agents working in this repository. The README and
   (`programs.pressbox`)
 - `nix/`: flake parts (packages, checks, dev shell), loaded through devfmt's
   `mkFlake` and `importTree`
+- `site/`: the website (pressbox.red-oxide.org), Zola with the rivet theme as a
+  submodule. Its guide is written for the site; its reference pages render
+  `docs/*.md` from GitHub, so `docs/` stays the only copy. `just site-serve`
+  previews it.
 - The Apple and Android apps live in their own repos (red-oxide/pressbox-darwin,
   red-oxide/pressbox-android). Don't add mobile code here.
 
@@ -59,7 +63,8 @@ the dev shell.
 - **Database schema.** Change it only by appending a migration to the list in
   `crates/pressboxd/src/db.rs`. Never edit an existing migration.
 - **Module options.** If you add or change an option in `modules/`, update
-  `docs/server.md` or `docs/clients.md` to match.
+  `docs/server.md` or `docs/clients.md` to match, and the guide in
+  `site/content/guide/` where it shows the option.
 - **Dependencies.** Don't add crates or pins, or run `just update`
   (`tack update`) / `cargo update`, unless asked. Nix inputs are tack pins in
   `.tack/pins.toml`, not flake inputs. A new crate must pass `just deny`; don't

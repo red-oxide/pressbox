@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# pressbox.red-oxide.org: the guide to installing pressbox and setting up its
+# clients. Built with Zola and the rivet theme (themes/rivet, a submodule) on
+# Cloudflare Pages, with site/ as the project's root directory.
+
+author      = "Chris Palmer"
+base_url    = "https://pressbox.red-oxide.org"
+description = "A self-hosted feed reader whose feeds and users are declared in NixOS, with terminal, desktop, iPhone and Android clients."
+title       = "pressbox"
+
+theme = "rivet"
+
+default_language = "en"
+
+build_search_index = false
+compile_sass       = true
+minify_html        = true
+
+# No feed: the site has no dated posts. Releases are in CHANGELOG.md and on
+# red-oxide.org's news.
+generate_feeds = false
+
+[extra]
+
+# The Zola to build with, everywhere: set ZOLA_VERSION in Cloudflare Pages to
+# this too. CI fails when nixpkgs' Zola differs (.github/workflows/site.yml).
+zola_version = "0.23.6"
+
+# rivet's settings (themes/rivet/README.md)
+[extra.rivet]
+footer_links = [{ name = "GPL-3.0 / CC BY-SA 4.0", path = "license/" }]
+hero_image = { src = "logo.svg", size = 128, shape = "square" }
+logo = "logo.svg"
+nav = [
+  { name = "guide", path = "guide/" },
+  { name = "reference", path = "reference/" },
+]
+og_image = { path = "logo-512.png", width = 512, height = 512 }
+site_css = true
+
+[markdown]
+github_alerts = true

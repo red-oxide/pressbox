@@ -1,0 +1,56 @@
+{#-
+SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+SPDX-License-Identifier: GPL-3.0-only
+-#}
+{#-
+    Components for the site's content (Zola >= 0.23). Not "components.html",
+    which would replace rivet's.
+
+    screenshot: a client screenshot.
+
+        {{ <screenshot name="tui" alt="…" caption="…" /> }}
+        {{ <screenshot name="iphone-items" alt="…" phone={true} /> }}
+
+        name     shows static/screenshots/<name>.png, or <name>-dark.png and
+                 <name>-light.png picked by the color scheme when both exist
+        alt      the image's text alternative
+        caption  shown under it
+        phone    narrower, for tall phone screenshots
+
+    Until the file exists it shows a placeholder, so pages can be written
+    before their screenshots are taken.
+-#}
+{%- component screenshot(name: string, alt: string, caption: string = "", phone: bool = false) -%}
+    {%- set base = "screenshots/" ~ name -%}
+    {%- set image = get_image_metadata(path=base ~ ".png", allow_missing=true) -%}
+    {%- set dark = get_image_metadata(path=base ~ "-dark.png", allow_missing=true) -%}
+    {%- set light = get_image_metadata(path=base ~ "-light.png", allow_missing=true) -%}
+    <figure class="screenshot{% if phone %} screenshot--phone{% endif %}">
+        {%- if dark and light %}
+            <picture>
+                <source srcset="{{ get_url(path=base ~ '-light.png') }}"
+                        media="(prefers-color-scheme: light)">
+                <img src="{{ get_url(path=base ~ '-dark.png') }}"
+                     alt="{{ alt }}"
+                     width="{{ dark.width }}"
+                     height="{{ dark.height }}"
+                     loading="lazy">
+            </picture>
+        {%- elif image %}
+            <img src="{{ get_url(path=base ~ '.png') }}"
+                 alt="{{ alt }}"
+                 width="{{ image.width }}"
+                 height="{{ image.height }}"
+                 loading="lazy">
+        {%- else %}
+            <div class="screenshot-placeholder"
+                 role="img"
+                 aria-label="Screenshot to come: {{ alt }}">
+                <span>Screenshot to come</span>
+            </div>
+        {%- endif %}
+        {%- if caption %}
+            <figcaption>{{ caption }}</figcaption>
+        {%- endif %}
+    </figure>
+{%- endcomponent screenshot -%}
