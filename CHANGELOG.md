@@ -27,6 +27,11 @@ own releases.
 - serde 1.0.230 and owned_ttf_parser 0.25.3 (with ab_glyph 0.2.33, which
   builds against it), replacing yanked releases.
 
+### Docs
+
+- How to restore a backup, in `docs/server.md`: stopping the service, swapping
+  the database, and what changes when it starts on the restored copy.
+
 ### Server
 
 - An OpenAPI 3.1 description of the HTTP API, built from the routes and the
