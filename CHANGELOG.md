@@ -71,6 +71,9 @@ own releases.
   to setting up each client, with screenshots to come, and reference pages
   rendered from `docs/`. `just site-serve` previews it.
 
+- Screenshots of the desktop and terminal clients on the website, in Birdland
+  and Birdland Light to follow the reader's color scheme.
+
 - devfmt only formats Nix, shell, just, TOML, Markdown, JSON and YAML unless
   told otherwise, so `nix/treefmt.nix` turns on Rust.
 
