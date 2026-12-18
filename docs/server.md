@@ -151,3 +151,49 @@ pressboxd integrates with systemd directly:
   the port, so it stays open across restarts.
 
 Outside systemd all of this is skipped and pressboxd runs the same by hand.
+
+### Restoring a backup
+
+Backups are complete SQLite databases, written with `VACUUM INTO`, in
+`/var/lib/private/pressbox/backups` (`/var/lib/pressbox/backups` to the
+service), named by time: `pressbox-20261217T030000.000.db`. `pressboxctl backup`
+takes one on demand. To put one back, as root (`sudo -i`):
+
+```sh
+# Stop pressboxd and the backup timer, and pressbox.socket too if
+# socketActivation is on.
+systemctl stop pressbox-backup.timer pressbox.service
+cd /var/lib/private/pressbox
+
+# Keep the current database, with its -wal and -shm files, in case.
+mkdir before-restore
+mv pressbox.db* before-restore/
+
+# The backup is already owned by pressbox's user; keep that and its mode.
+cp --preserve=mode,ownership backups/pressbox-20261217T030000.000.db pressbox.db
+
+# Start it again (pressbox.socket instead, with socketActivation).
+systemctl start pressbox.service pressbox-backup.timer
+pressboxctl status
+```
+
+Copying a database over a running server, or leaving an old `-wal` file next to
+the restored one, can corrupt it: stop first, and move the `-wal` and `-shm`
+files along with the old database.
+
+When pressboxd starts on the restored database, it:
+
+- **applies the configuration again**, so feeds and users follow
+  `services.pressbox` as it is now, not as it was at the backup;
+- **runs any newer migrations**, so a backup from an older pressbox works. One
+  from a newer pressbox than the one running refuses to start ("database
+  schema version … is newer than this pressboxd");
+- **goes back to the backup's devices**: devices paired since then need pairing
+  again, and devices revoked since then work again until revoked once more
+  (`pressboxctl devices`, `pressboxctl revoke`). Pending pairing codes are
+  gone, as on any restart;
+- **goes back to the backup's reading state**: read and starred items, podcast
+  positions and Up Next are as they were then. Items published since come back
+  at the next fetch.
+
+Once it's running as expected, `rm -r /var/lib/private/pressbox/before-restore`.
