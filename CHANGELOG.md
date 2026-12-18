@@ -79,6 +79,9 @@ own releases.
 - Screenshots of the desktop and terminal clients on the website, in Birdland
   and Birdland Light to follow the reader's color scheme.
 
+- Screenshots of the Android app on the website: the item list and the player,
+  in light and dark.
+
 - devfmt only formats Nix, shell, just, TOML, Markdown, JSON and YAML unless
   told otherwise, so `nix/treefmt.nix` turns on Rust.
 
