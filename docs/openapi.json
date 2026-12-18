@@ -807,6 +807,16 @@
               }
             }
           },
+          "403": {
+            "description": "Pairing is turned off on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Too many pairings are waiting",
             "content": {
