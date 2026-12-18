@@ -30,3 +30,9 @@ precedence              = "aggregate"
 SPDX-FileCopyrightText  = "2026 Chris Palmer <chris@red-oxide.org>"
 SPDX-License-Identifier = "CC-BY-SA-4.0"
 path                    = ["site/static/*.png", "site/static/favicon.ico"]
+
+# Client screenshots for the website.
+[[annotations]]
+SPDX-FileCopyrightText  = "2026 Chris Palmer <chris@red-oxide.org>"
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+path                    = "site/static/screenshots/*.png"
