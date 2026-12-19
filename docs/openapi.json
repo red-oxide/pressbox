@@ -887,7 +887,7 @@
         "tags": [
           "pairing"
         ],
-        "summary": "Pairing requests waiting for approval.",
+        "summary": "Pairing requests waiting for approval. Only admins may list them: the code\nis what proves a request is yours, so other users approve one they know.",
         "operationId": "listPairings",
         "responses": {
           "200": {
@@ -904,6 +904,16 @@
           },
           "401": {
             "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only admins can list pairings",
             "content": {
               "application/json": {
                 "schema": {

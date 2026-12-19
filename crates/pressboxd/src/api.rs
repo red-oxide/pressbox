@@ -63,7 +63,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
         .routes(routes!(me, unpair))
-        .routes(routes!(pairings))
+        .routes(routes!(pairings_as))
         .routes(routes!(approve))
         .routes(routes!(deny_as))
 }
@@ -750,11 +750,29 @@ async fn pair_poll(State(state): State<Arc<AppState>>, Path(poll_id): Path<Strin
     }
 }
 
-/// Pairing requests waiting for approval.
+/// Pairing requests waiting for approval. Only admins may list them: the code
+/// is what proves a request is yours, so other users approve one they know.
 #[utoipa::path(
     get, path = "/pairings", operation_id = "listPairings", tag = tag::PAIRING,
-    responses((status = 200, body = Vec<PendingPairing>)),
+    responses(
+        (status = 200, body = Vec<PendingPairing>),
+        (status = 403, description = "Only admins can list pairings", body = ErrorResponse),
+    ),
 )]
+async fn pairings_as(
+    state: State<Arc<AppState>>,
+    Extension(user): User,
+) -> ApiResult<Json<Vec<PendingPairing>>> {
+    if !user.admin {
+        return Err(ApiError::Forbidden(
+            "only admins can list pairings; approve a device by its code",
+        ));
+    }
+    Ok(pairings(state).await)
+}
+
+/// Pairing requests waiting for approval (shared with the control socket,
+/// which needs no admin check).
 pub async fn pairings(State(state): State<Arc<AppState>>) -> Json<Vec<PendingPairing>> {
     Json(state.pairings.list(now()))
 }
@@ -1461,6 +1479,28 @@ mod tests {
             client_address(&proxied, &axum::http::HeaderMap::new(), None),
             "unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn only_admins_list_pairings() {
+        let (s, chris, anna) = household().await;
+        let (_, body) = call(&s, "POST", "/api/v1/pair", Some(r#"{"name":"x"}"#), None).await;
+        let p: PairStart = serde_json::from_str(&body).unwrap();
+        let (status, body) = call(&s, "GET", "/api/v1/pairings", None, Some(&anna)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error":"only admins can list pairings; approve a device by its code"}"#
+            )
+        );
+        let (status, body) = call(&s, "GET", "/api/v1/pairings", None, Some(&chris)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(&p.code), "{body}");
+        // Knowing the code is enough to approve it.
+        let uri = format!("/api/v1/pairings/{}/approve", p.code);
+        let (status, _) = call(&s, "POST", &uri, None, Some(&anna)).await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]

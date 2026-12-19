@@ -8,8 +8,9 @@
 use std::time::Duration;
 
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, Feed, Flag, Item, ItemPage, ItemQuery, Me, PairApproved,
-    PairRequest, PairStart, Position, Queue, QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery, Me,
+    PairApproved, PairRequest, PairStart, Position, Queue, QueueOrder, Transcript, Updated,
+    Version,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -66,7 +67,7 @@ impl Client {
         match resp.status() {
             s if s.is_success() => Ok(resp),
             StatusCode::UNAUTHORIZED => Err("the server rejected the token (401)".into()),
-            s => Err(format!("server returned {s}")),
+            _ => Err(failure(resp).await),
         }
     }
 
@@ -151,7 +152,7 @@ impl Client {
         }
         let resp = match resp.status() {
             s if s.is_success() => resp,
-            s => return Err(format!("server returned {s}")),
+            _ => return Err(failure(resp).await),
         };
         resp.json().await.map(Some).map_err(describe)
     }
@@ -169,11 +170,20 @@ impl Client {
     }
 
     pub async fn pair_start(self, name: String) -> Result<PairStart> {
-        Self::json(
-            self.request(Method::POST, "/api/v1/pair")
-                .json(&PairRequest { name }),
-        )
-        .await
+        let resp = self
+            .request(Method::POST, "/api/v1/pair")
+            .json(&PairRequest { name })
+            .send()
+            .await
+            .map_err(describe)?;
+        match resp.status() {
+            s if s.is_success() => resp.json().await.map_err(describe),
+            StatusCode::FORBIDDEN => Err(format!(
+                "{}; an admin can add this device with `pressboxctl add-device`",
+                failure(resp).await
+            )),
+            _ => Err(failure(resp).await),
+        }
     }
 
     /// Polls until the pairing is approved, denied or expired.
@@ -192,7 +202,7 @@ impl Client {
                 StatusCode::OK => return resp.json().await.map_err(describe),
                 StatusCode::ACCEPTED => tokio::time::sleep(every).await,
                 StatusCode::NOT_FOUND => return Err("the request was denied or expired".into()),
-                s => return Err(format!("server returned {s}")),
+                _ => return Err(failure(resp).await),
             }
         }
     }
@@ -212,7 +222,7 @@ impl Client {
             StatusCode::FORBIDDEN => Err("only admins can approve devices for other users".into()),
             StatusCode::BAD_REQUEST => Err("no such user".into()),
             s if s.is_success() => resp.json().await.map_err(describe),
-            s => Err(format!("server returned {s}")),
+            _ => Err(failure(resp).await),
         }
     }
 }
@@ -224,6 +234,16 @@ pub fn normalize_server(server: &str) -> String {
         server.to_owned()
     } else {
         format!("https://{server}")
+    }
+}
+
+/// Why the server refused: the message it sent, or the status if it sent none
+/// (a proxy's error page, say).
+async fn failure(resp: Response) -> String {
+    let status = resp.status();
+    match resp.json::<ErrorResponse>().await {
+        Ok(e) if !e.error.is_empty() => e.error,
+        _ => format!("server returned {status}"),
     }
 }
 
@@ -437,6 +457,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!describe(other).is_empty());
+    }
+
+    #[tokio::test]
+    async fn shows_the_servers_message() {
+        let (base, _requests) = server(vec![
+            (400, r#"{"error":"malformed cursor"}"#),
+            (502, r#"{"error":"could not fetch the file"}"#),
+            (502, "<html>Bad gateway</html>"),
+            (429, r#"{"error":"too many pending pairings"}"#),
+            (403, r#"{"error":"pairing is turned off on this server"}"#),
+            (500, r#"{"error":""}"#),
+        ]);
+        let client = Client::new(&base, Some("tok".into())).unwrap();
+        assert_eq!(
+            client.clone().refresh().await.unwrap_err(),
+            "malformed cursor"
+        );
+        assert_eq!(
+            client.clone().transcript(7).await.unwrap_err(),
+            "could not fetch the file"
+        );
+        assert_eq!(
+            client.clone().refresh().await.unwrap_err(),
+            "server returned 502 Bad Gateway"
+        );
+        let pair = || client.clone().pair_start("laptop".into());
+        assert_eq!(pair().await.unwrap_err(), "too many pending pairings");
+        assert_eq!(
+            pair().await.unwrap_err(),
+            "pairing is turned off on this server; \
+             an admin can add this device with `pressboxctl add-device`"
+        );
+        assert_eq!(
+            client.refresh().await.unwrap_err(),
+            "server returned 500 Internal Server Error"
+        );
     }
 
     #[tokio::test]
