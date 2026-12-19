@@ -13,7 +13,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo};
+use pressbox_api::{
+    ChangeEvent, Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo,
+};
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
 use crate::{
@@ -681,15 +683,7 @@ impl Db {
     ) -> Result<Changes> {
         // Read before the changes: one made in between is then seen again
         // next time rather than missed.
-        let latest: i64 = self
-            .conn
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'changes'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let latest = self.latest_change()?;
         let start = |reset| Changes {
             next: format!("{latest}.{now}"),
             reset,
@@ -753,6 +747,57 @@ impl Db {
             }
         }
         Ok(changes)
+    }
+
+    /// The number of the latest change there was, for anyone.
+    pub fn latest_change(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'changes'")?
+            .query_row([], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// What kind of things changed for a user after the change numbered
+    /// `since`, and their unread counts; `None` if nothing did. Without
+    /// `since`, everything counts as changed.
+    pub fn change_event(&self, user: i64, since: Option<i64>) -> Result<Option<ChangeEvent>> {
+        let (items, queue) = match since {
+            None => (true, true),
+            Some(since) => self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(MAX(c.item_id != 0), 0), COALESCE(MAX(c.item_id = 0), 0)
+                     FROM changes c WHERE c.seq > ?2 AND (c.user_id = ?1
+                       OR (c.user_id = 0 AND (c.gone = 1 OR EXISTS (
+                           SELECT 1 FROM items i {USER_JOINS}
+                           WHERE i.id = c.item_id AND {VISIBLE}))))"
+                ))?
+                .query_row(params![user, since], |r| Ok((r.get(0)?, r.get(1)?)))?,
+        };
+        if !items && !queue {
+            return Ok(None);
+        }
+        let feeds = self.feeds(user)?;
+        Ok(Some(ChangeEvent {
+            items,
+            queue,
+            unread: feeds.iter().map(|f| f.unread).sum(),
+            unread_episodes: feeds.iter().map(|f| f.unread_episodes).sum(),
+        }))
+    }
+
+    /// Whether a device (or, for `None`, the static token) still signs in as
+    /// this user.
+    pub fn signed_in(&self, user: i64, device: Option<&str>) -> Result<bool> {
+        let Some(device) = device else {
+            return Ok(true);
+        };
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM devices WHERE name = ?2 AND user_id = ?1")?
+            .exists(params![user, device])?)
     }
 
     /// Whether changes after `since` can't all be told any more: the user's

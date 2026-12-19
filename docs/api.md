@@ -26,6 +26,7 @@ seconds.
 | GET | `/api/v1/feeds` | | `[Feed]` |
 | GET | `/api/v1/items` | `feed`, `tag`, `unread`, `starred`, `media`, `in_progress`, `q`, `limit`, `cursor` | `{items, next_cursor}` |
 | GET | `/api/v1/changes` | `since`, `limit` | `{items, removed, queue?, next, more, reset}` |
+| GET | `/api/v1/events` | | server-sent `change` events: `{items, queue, unread, unread_episodes}` |
 | GET | `/api/v1/items/{id}` | | `Item` with `content` |
 | PUT | `/api/v1/items/{id}/read` | `{"value": bool}`, optional `at` | 204 |
 | PUT | `/api/v1/items/{id}/starred` | `{"value": bool}`, optional `at` | 204 |
@@ -113,6 +114,27 @@ have their own time, and on a tie the later write wins. Without `at` a change is
 made now, and an `at` in the future counts as now. For the queue, `at` is when
 the list was made: episodes marked read since are left out, and the answer is the
 queue as it then is.
+
+### Events
+
+`GET /api/v1/events` stays open and says when something changes, as server-sent
+events, so a client doesn't have to poll:
+
+```
+event: change
+data: {"items":true,"queue":false,"unread":12,"unread_episodes":3}
+```
+
+The first comes right away. After that there is one each time something changes
+for the user, with changes made close together in one. `items` means items are
+new, updated or gone, or their read, starred or position changed, and `queue`
+that Up Next did. `GET /api/v1/changes` says what exactly, which also covers the
+time a client wasn't connected. For an unread count alone, the event is enough.
+
+The connection ends when the server stops or the device is signed out (within a
+minute). Clients connect again after a short wait. Lines starting with `:` are
+only there to keep it open. A reverse proxy must not buffer it: nginx is told so
+by the response, and Caddy and `tailscale serve` don't.
 
 ### Podcasts
 

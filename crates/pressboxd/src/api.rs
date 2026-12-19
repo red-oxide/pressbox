@@ -19,6 +19,7 @@
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -26,12 +27,16 @@ use axum::{
     extract::{ConnectInfo, Path, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures::StreamExt;
 use pressbox_api::{
-    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed, Flag,
-    Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
-    PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, ChangeEvent, Changes, ChangesQuery, Chapters, Device, ErrorResponse,
+    Feed, Flag, Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest,
+    PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -54,6 +59,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(read_all))
         .routes(routes!(items))
         .routes(routes!(changes))
+        .routes(routes!(events))
         .routes(routes!(mark_read))
         .routes(routes!(item))
         .routes(routes!(set_read))
@@ -388,6 +394,37 @@ async fn item(
         .await?
         .map(Json)
         .ok_or(ApiError::NotFound)
+}
+
+/// Says when something changes for the user, as server-sent events. The first
+/// `change` event comes right away. The connection stays open until the client
+/// closes it, the device is signed out or the server stops; clients then
+/// connect again.
+#[utoipa::path(
+    get, path = "/events", operation_id = "streamEvents", tag = tag::ITEMS,
+    responses(
+        (status = 200, description = "`change` events, each with a `ChangeEvent` as its data",
+         body = ChangeEvent, content_type = "text/event-stream"),
+    ),
+)]
+async fn events(State(state): State<Arc<AppState>>, Extension(user): User) -> Response {
+    let events = crate::events::stream(state, user).map(|event| match event {
+        Ok(event) => Event::default()
+            .event("change")
+            .json_data(event)
+            .map_err(anyhow::Error::from),
+        Err(e) => {
+            tracing::error!("reading changes for an event: {e:#}");
+            Err(e)
+        }
+    });
+    (
+        // Keeps nginx from holding events back until it has a bufferful.
+        [("x-accel-buffering", "no")],
+        // Comments, so proxies don't take the connection for a dead one.
+        Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(25))),
+    )
+        .into_response()
 }
 
 /// When a change a client sends was made: now, unless it says earlier. A

@@ -47,6 +47,9 @@ own releases.
 
 ### Server
 
+- `GET /api/v1/events` tells connected clients when something changes, with their
+  unread counts, as server-sent events. They no longer have to poll.
+
 - `GET /api/v1/changes` says what changed for a user since an earlier call: new,
   updated and removed items, read, starred and position changes, and Up Next. A
   client with its own copy no longer has to fetch its lists again.

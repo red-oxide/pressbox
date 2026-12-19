@@ -165,6 +165,42 @@
         ]
       }
     },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Says when something changes for the user, as server-sent events. The first\n`change` event comes right away. The connection stays open until the client\ncloses it, the device is signed out or the server stops; clients then\nconnect again.",
+        "operationId": "streamEvents",
+        "responses": {
+          "200": {
+            "description": "`change` events, each with a `ChangeEvent` as its data",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeEvent"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
     "/api/v1/feeds": {
       "get": {
         "tags": [
@@ -1427,6 +1463,38 @@
           "user": {
             "type": "string",
             "description": "The user it was added to."
+          }
+        }
+      },
+      "ChangeEvent": {
+        "type": "object",
+        "description": "The data of each `change` event of `GET /api/v1/events`.",
+        "required": [
+          "items",
+          "queue",
+          "unread",
+          "unread_episodes"
+        ],
+        "properties": {
+          "items": {
+            "type": "boolean",
+            "description": "Items are new, updated or gone, or their read, starred or position\nchanged. `GET /api/v1/changes` says which."
+          },
+          "queue": {
+            "type": "boolean",
+            "description": "Up Next changed."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The user's unread items now, in all their feeds.",
+            "minimum": 0
+          },
+          "unread_episodes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many of those are podcast episodes.",
+            "minimum": 0
           }
         }
       },

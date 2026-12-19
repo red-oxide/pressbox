@@ -607,6 +607,7 @@ fn store(
         db.prune(url, state.max_items_per_feed, cutoff)?;
     }
     db.record_fetch(url, now, result)?;
+    state.announce(&db);
     Ok(new)
 }
 

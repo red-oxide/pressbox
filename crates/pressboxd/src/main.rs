@@ -17,6 +17,7 @@ mod admin;
 mod api;
 mod config;
 mod db;
+mod events;
 mod fetch;
 mod media;
 mod openapi;
@@ -79,6 +80,8 @@ pub struct AppState {
     /// A lock for each chapters or transcript URL being fetched, so requests
     /// for the same file share one fetch. Gone once nobody holds it.
     media_fetches: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Tells clients connected to `GET /api/v1/events` about changes.
+    events: events::Events,
 }
 
 impl AppState {
@@ -102,6 +105,7 @@ impl AppState {
             behind_proxy: false,
             media_failures: Mutex::default(),
             media_fetches: Mutex::default(),
+            events: events::Events::default(),
         })
     }
 
@@ -185,7 +189,22 @@ impl AppState {
         F: FnOnce(&mut Db) -> Result<T> + Send + 'static,
     {
         let state = self.clone();
-        tokio::task::spawn_blocking(move || f(&mut state.db())).await?
+        tokio::task::spawn_blocking(move || {
+            let mut db = state.db();
+            let result = f(&mut db);
+            state.announce(&db);
+            result
+        })
+        .await?
+    }
+
+    /// Lets connected clients know of any changes a write made. Called after
+    /// every write, with the connection still held.
+    pub fn announce(&self, db: &Db) {
+        match db.latest_change() {
+            Ok(seq) => self.events.publish(seq),
+            Err(e) => tracing::warn!("reading the latest change: {e:#}"),
+        }
     }
 }
 
@@ -318,6 +337,12 @@ impl Server {
         let control = axum::serve(self.control, admin::router(state.clone()));
         let control = tokio::spawn(control.into_future());
 
+        // Connections waiting for events would otherwise keep it from ending.
+        let closing = state.clone();
+        let shutdown = async move {
+            shutdown.await;
+            closing.events.close();
+        };
         let api = api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         let served = axum::serve(self.listener, api)
             .with_graceful_shutdown(shutdown)
@@ -510,8 +535,22 @@ mod tests {
                 let error = Server::start(&taken, None).await.err().unwrap();
                 assert!(format!("{error}").starts_with("binding"), "{error}");
 
+                // Waits for changes until the server stops.
+                let mut events = http
+                    .get(format!("{base}/api/v1/events"))
+                    .bearer_auth("static-secret")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(events.headers()["content-type"], "text/event-stream");
+                let first = events.chunk().await.unwrap().unwrap();
+                let first = String::from_utf8_lossy(&first).into_owned();
+                assert!(first.starts_with("event: change\ndata: {"), "{first}");
+
                 stop.send(()).unwrap();
-                running.await.unwrap().unwrap();
+                let stopped = tokio::time::timeout(Duration::from_secs(5), running);
+                stopped.await.expect("it stops").unwrap().unwrap();
+                assert_eq!(events.chunk().await.unwrap(), None);
                 assert!(!control.exists(), "the control socket is removed");
                 assert!(
                     http.get(format!("{base}/health")).send().await.is_err(),

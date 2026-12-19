@@ -381,6 +381,21 @@ pub struct Changes {
     pub reset: bool,
 }
 
+/// The data of each `change` event of `GET /api/v1/events`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ChangeEvent {
+    /// Items are new, updated or gone, or their read, starred or position
+    /// changed. `GET /api/v1/changes` says which.
+    pub items: bool,
+    /// Up Next changed.
+    pub queue: bool,
+    /// The user's unread items now, in all their feeds.
+    pub unread: u32,
+    /// How many of those are podcast episodes.
+    pub unread_episodes: u32,
+}
+
 /// Body for `POST /api/v1/pair`: a client asking to be paired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
