@@ -38,7 +38,7 @@ jobs:
           submodules: true
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
 
       # Cloudflare Pages builds with the Zola in its ZOLA_VERSION setting, and
       # `just site-build` with nixpkgs' Zola. extra.zola_version in
