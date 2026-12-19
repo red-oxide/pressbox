@@ -50,8 +50,8 @@ pairing = true
 # Have pressboxd back up its database: "hourly", "daily" or "weekly". Without
 # this section it only does when you run `pressboxctl backup`.
 [backup]
+keep     = 14
 schedule = "daily"
-keep = 14
 
 # Feeds everyone gets, by an id of letters, digits, "-" and "_". Only url is
 # required.
@@ -59,10 +59,12 @@ keep = 14
 url = "https://lwn.net/headlines/rss"
 
 [feeds.nixos]
-url = "https://nixos.org/blog/announcements-rss.xml"
+tags  = ["nix"]
 title = "NixOS"
-tags = ["nix"]
+url   = "https://nixos.org/blog/announcements-rss.xml"
+
 refresh_interval = 3600
+
 # Fetch each item's page, for feeds that only carry a summary.
 full_text = false
 

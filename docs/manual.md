@@ -102,7 +102,7 @@ podman run -d --name pressbox \
   -p 127.0.0.1:8470:8470 \
   -v ./pressbox.toml:/etc/pressbox/pressbox.toml:ro,Z \
   -v pressbox-data:/var/lib/pressbox \
-  --health-cmd 'pressboxctl status' \
+  --health-cmd '["CMD", "pressboxctl", "status"]' \
   ghcr.io/red-oxide/pressbox:latest
 
 podman exec pressbox pressboxctl approve K7W-4QX

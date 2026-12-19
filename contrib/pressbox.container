@@ -20,7 +20,8 @@ Volume=%E/pressbox/pressbox.toml:/etc/pressbox/pressbox.toml:ro,Z
 Volume=pressbox-data:/var/lib/pressbox
 # pressboxd says when it is ready.
 Notify=true
-HealthCmd=pressboxctl status
+# As a list, since the image has no shell to run a command line with.
+HealthCmd=["CMD","pressboxctl","status"]
 ReadOnly=true
 NoNewPrivileges=true
 DropCapability=all
