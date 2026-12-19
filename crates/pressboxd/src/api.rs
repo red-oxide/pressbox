@@ -29,8 +29,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pressbox_api::{
-    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, ErrorResponse, Feed, Flag, Item,
-    ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
+    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed, Flag,
+    Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
     PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
@@ -64,6 +64,8 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
         .routes(routes!(me, unpair))
+        .routes(routes!(devices))
+        .routes(routes!(revoke_device))
         .routes(routes!(pairings_as))
         .routes(routes!(approve))
         .routes(routes!(deny_as))
@@ -103,6 +105,7 @@ pub mod tag {
     pub const ITEMS: &str = "items";
     pub const PODCASTS: &str = "podcasts";
     pub const PAIRING: &str = "pairing";
+    pub const DEVICES: &str = "devices";
     pub const SERVER: &str = "server";
 }
 
@@ -267,9 +270,48 @@ async fn unpair(
         "the static token is not a device; remove it from the configuration",
     ))?;
     let name = device.clone();
-    let removed = state.write(move |db| db.remove_device(&name)).await?;
+    let removed = state.write(move |db| db.remove_device(&name, None)).await?;
     if removed {
         tracing::info!("device {device:?} of {} signed out", user.name);
+    }
+    found(removed)
+}
+
+/// Where the user is signed in. Admins see everyone's devices.
+#[utoipa::path(
+    get, path = "/devices", operation_id = "listDevices", tag = tag::DEVICES,
+    responses((status = 200, body = Vec<Device>)),
+)]
+async fn devices(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+) -> ApiResult<Json<Vec<Device>>> {
+    let whose = (!user.admin).then_some(user.id);
+    Ok(Json(state.read(move |db| db.devices(whose)).await?))
+}
+
+/// Signs a device out by revoking its token: one of the user's own, or, for
+/// admins, anyone's.
+#[utoipa::path(
+    delete, path = "/devices/{name}", operation_id = "revokeDevice", tag = tag::DEVICES,
+    params(("name" = String, Path, description = "The device's `name`")),
+    responses(
+        (status = 204, description = "The device's token is revoked"),
+        (status = 404, description = "No such device, or not this user's", body = ErrorResponse),
+    ),
+)]
+async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    let whose = (!user.admin).then_some(user.id);
+    let device = name.clone();
+    let removed = state
+        .write(move |db| db.remove_device(&device, whose))
+        .await?;
+    if removed {
+        tracing::info!("{} revoked device {name:?}", user.name);
     }
     found(removed)
 }
@@ -1280,7 +1322,7 @@ mod tests {
         );
 
         // Revoking the device locks it out.
-        assert!(s.db().remove_device("new-phone").unwrap());
+        assert!(s.db().remove_device("new-phone", None).unwrap());
         assert_eq!(
             call(&s, "GET", "/api/v1/feeds", None, device).await.0,
             StatusCode::UNAUTHORIZED
@@ -1573,6 +1615,32 @@ mod tests {
             (status, body.as_str()),
             (StatusCode::BAD_REQUEST, r#"{"error":"invalid since"}"#)
         );
+    }
+
+    #[tokio::test]
+    async fn devices_are_listed_and_signed_out() {
+        let (s, chris, anna) = household().await;
+        let names = async |token: &String| {
+            let (status, body) = call(&s, "GET", "/api/v1/devices", None, Some(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let devices: Vec<Device> = serde_json::from_str(&body).unwrap();
+            devices.into_iter().map(|d| d.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&anna).await, ["phone"], "her own");
+        assert_eq!(names(&chris).await, ["phone", "laptop"], "an admin: all");
+
+        // Someone else's device looks like no device.
+        let revoke = async |name: &str, token: &String| {
+            let uri = format!("/api/v1/devices/{name}");
+            call(&s, "DELETE", &uri, None, Some(token)).await.0
+        };
+        assert_eq!(revoke("laptop", &anna).await, StatusCode::NOT_FOUND);
+        assert_eq!(revoke("nothing", &chris).await, StatusCode::NOT_FOUND);
+        assert_eq!(revoke("phone", &chris).await, StatusCode::NO_CONTENT);
+        let (status, _) = call(&s, "GET", "/api/v1/devices", None, Some(&anna)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
+        // Itself, too.
+        assert_eq!(revoke("laptop", &chris).await, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

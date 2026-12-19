@@ -61,6 +61,10 @@ own releases.
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
 
+- `GET /api/v1/devices` lists where a user is signed in, and
+  `DELETE /api/v1/devices/{name}` signs a device out: their own, or anyone's for
+  admins. Only `pressboxctl` could before.
+
 - `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
   `pressbox.toml`, and the OPML commands read standard input with `-`.
 

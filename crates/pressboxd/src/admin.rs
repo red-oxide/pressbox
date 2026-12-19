@@ -131,7 +131,7 @@ async fn users(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<UserInf
 }
 
 async fn devices(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<Device>>> {
-    Ok(Json(state.read(|db| db.devices()).await?))
+    Ok(Json(state.read(|db| db.devices(None)).await?))
 }
 
 /// The named user, or the only user when none is named.
@@ -179,7 +179,9 @@ async fn remove_device(
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<StatusCode> {
     let target = name.clone();
-    let removed = state.write(move |db| db.remove_device(&target)).await?;
+    let removed = state
+        .write(move |db| db.remove_device(&target, None))
+        .await?;
     if removed {
         tracing::info!("revoked device {name:?}");
     }

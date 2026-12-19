@@ -77,6 +77,94 @@
         ]
       }
     },
+    "/api/v1/devices": {
+      "get": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Where the user is signed in. Admins see everyone's devices.",
+        "operationId": "listDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/devices/{name}": {
+      "delete": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Signs a device out by revoking its token: one of the user's own, or, for\nadmins, anyone's.",
+        "operationId": "revokeDevice",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The device's `name`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The device's token is revoked"
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such device, or not this user's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
     "/api/v1/feeds": {
       "get": {
         "tags": [
@@ -1453,6 +1541,35 @@
           }
         }
       },
+      "Device": {
+        "type": "object",
+        "description": "A paired device.",
+        "required": [
+          "name",
+          "user",
+          "created"
+        ],
+        "properties": {
+          "created": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_seen": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string",
+            "description": "The user it belongs to."
+          }
+        }
+      },
       "Enclosure": {
         "type": "object",
         "description": "One media file.",
@@ -2211,6 +2328,10 @@
     {
       "name": "pairing",
       "description": "How a device gets a token, and approving others"
+    },
+    {
+      "name": "devices",
+      "description": "Where a user is signed in"
     },
     {
       "name": "server",

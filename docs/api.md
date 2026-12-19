@@ -21,6 +21,8 @@ seconds.
 | GET | `/api/v1/pair/{poll_id}` | | 202 pending; `{token, name}` once; 404 |
 | GET | `/api/v1/me` | | `{user, admin, device}` |
 | DELETE | `/api/v1/me` | | 204; revokes the token sent, 400 for the static token |
+| GET | `/api/v1/devices` | | `[{name, user, created, last_seen}]`; everyone's for admins |
+| DELETE | `/api/v1/devices/{name}` | | 204; 404 if it isn't yours, unless admin |
 | GET | `/api/v1/feeds` | | `[Feed]` |
 | GET | `/api/v1/items` | `feed`, `tag`, `unread`, `starred`, `media`, `in_progress`, `q`, `limit`, `cursor` | `{items, next_cursor}` |
 | GET | `/api/v1/changes` | `since`, `limit` | `{items, removed, queue?, next, more, reset}` |
@@ -67,7 +69,8 @@ one for 15 minutes without being fetched again. Requests for the same file that
 arrive together share one fetch.
 
 `DELETE /api/v1/me` is for signing out: it revokes the device whose token it is
-sent with, which then gets 401s like any revoked device.
+sent with, which then gets 401s like any revoked device. `DELETE /api/v1/devices/{name}` does the same to another device, a lost phone say: one of
+the user's own, or anyone's for an admin.
 
 Responses are compressed (gzip or brotli) when the request's `Accept-Encoding`
 allows it.
@@ -96,7 +99,8 @@ changes to answer with, 200 by default and at most 500. `next` is opaque.
 
 When `reset` is true the server can't tell what changed: it has been more than 30
 days, the user's feeds changed, or the database was restored from a backup. Fetch
-the lists again, drop what isn't in them, and go on from `next`. `GET /api/v1/feeds` is still how to see feeds, their unread counts and their errors.
+the lists again, drop what isn't in them, and go on from `next`. Feeds, their unread
+counts and their errors still come from `GET /api/v1/feeds`.
 
 Read, starred, position and queue writes can say when the user made the change,
 in `at`. One older than what the server has is ignored, though still answered as
@@ -121,8 +125,8 @@ clients can tell podcasts from news.
 
 `position` is where this user stopped playing, in seconds; it is left out
 when 0. Clients save it with `PUT /api/v1/items/{id}/position` every so often
-while playing and when pausing or stopping. When an episode
-is finished, clients mark it read and set its position to 0.
+while playing and when pausing or stopping. When an episode is finished, clients
+mark it read and set its position to 0.
 `in_progress=true` lists unread items with a saved position (started, not
 finished); `media=true` lists only items with media, and `media=false` only
 items without.

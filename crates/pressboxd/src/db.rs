@@ -1531,12 +1531,15 @@ impl Db {
         Ok(found.map(|(user, _)| user))
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
+    /// The devices of `user`, or of everyone.
+    pub fn devices(&self, user: Option<i64>) -> Result<Vec<Device>> {
         let mut stmt = self.conn.prepare(
             "SELECT d.name, u.name, d.created, d.last_seen FROM devices d
-             JOIN users u ON u.id = d.user_id ORDER BY u.name, d.name",
+             JOIN users u ON u.id = d.user_id
+             WHERE ?1 IS NULL OR u.id = ?1
+             ORDER BY u.name, d.name",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([user], |r| {
             Ok(Device {
                 name: r.get(0)?,
                 user: r.get(1)?,
@@ -1547,12 +1550,13 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Returns false if there is no such device.
-    pub fn remove_device(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM devices WHERE name = ?1", [name])?
-            > 0)
+    /// Returns false if there is no such device, or it isn't `user`'s, when
+    /// one is given.
+    pub fn remove_device(&self, name: &str, user: Option<i64>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM devices WHERE name = ?1 AND (?2 IS NULL OR user_id = ?2)",
+            params![name, user],
+        )? > 0)
     }
 
     /// Runs SQL on the connection, for tests that need a broken database
@@ -2402,7 +2406,7 @@ mod tests {
         db.sync(&config(&only_chris)).unwrap();
         assert!(db.user("anna").unwrap().is_none());
         assert_eq!(db.authenticate("h1", 1).unwrap(), None);
-        assert_eq!(db.devices().unwrap().len(), 1);
+        assert_eq!(db.devices(None).unwrap().len(), 1);
         let states: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM item_state", [], |r| r.get(0))
@@ -2428,13 +2432,13 @@ mod tests {
         assert!(db.authenticate("h1", 100).unwrap().unwrap().admin);
         assert_eq!(db.authenticate("nope", 100).unwrap(), None);
         db.authenticate("h2", 130).unwrap();
-        let devices = db.devices().unwrap();
+        let devices = db.devices(None).unwrap();
         assert_eq!(
             (devices[0].user.as_str(), devices[0].last_seen),
             ("anna", Some(100))
         );
-        assert!(db.remove_device("phone").unwrap());
-        assert!(!db.remove_device("phone").unwrap());
+        assert!(db.remove_device("phone", None).unwrap());
+        assert!(!db.remove_device("phone", None).unwrap());
         assert_eq!(db.static_token_user(None).unwrap().unwrap().name, "chris");
         let anna = db.static_token_user(Some("anna")).unwrap().unwrap();
         assert_eq!((anna.name.as_str(), anna.admin), ("anna", false));
@@ -3155,7 +3159,7 @@ mod tests {
             let name = db.add_device(chris, "pc", &format!("h{n}"), 0).unwrap();
             assert_eq!(&name, expected);
         }
-        assert!(db.remove_device("pc-2").unwrap());
+        assert!(db.remove_device("pc-2", None).unwrap());
         assert_eq!(
             db.add_device(chris, "pc", "h9", 0).unwrap(),
             "pc-2",

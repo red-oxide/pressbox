@@ -81,6 +81,7 @@ pub fn spec() -> openapi::OpenApi {
                 tag::PAIRING,
                 "How a device gets a token, and approving others",
             ),
+            (tag::DEVICES, "Where a user is signed in"),
             (tag::SERVER, "About the server and the token"),
         ]
         .map(|(name, about)| {
