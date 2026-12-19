@@ -16,7 +16,11 @@ use anyhow::{Context, Result, bail};
 use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo};
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
-use crate::{config::Config, sanitize};
+use crate::{
+    config::Config,
+    parse::{NewItem, hash_fields, media_json},
+    sanitize,
+};
 
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 500;
@@ -308,19 +312,6 @@ const REMOVED_KEPT: i64 = 30 * 86_400;
 
 /// The most episodes a user's queue holds.
 pub const MAX_QUEUE: usize = 500;
-
-/// An entry parsed (and sanitized) from a feed, ready to store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NewItem {
-    pub guid: String,
-    pub title: String,
-    pub url: Option<String>,
-    pub author: Option<String>,
-    pub summary: Option<String>,
-    pub content: Option<String>,
-    pub published: Option<i64>,
-    pub media: Option<Media>,
-}
 
 /// What the fetcher needs to poll a feed URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1635,41 +1626,6 @@ fn digest(item: &NewItem) -> String {
         fields.push(media.as_deref());
     }
     hash_fields(&fields)
-}
-
-/// How an item's media is stored: the API's JSON.
-pub fn media_json(media: Option<&Media>) -> Option<String> {
-    // Serializing plain structs of strings and numbers can't fail.
-    media.map(|m| serde_json::to_string(m).unwrap_or_default())
-}
-
-/// A short hex digest of a list of optional fields.
-pub fn hash_fields(parts: &[Option<&str>]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    for part in parts {
-        // A marker per field keeps ("ab", None) and ("a", "b") apart.
-        match part {
-            Some(text) => {
-                hasher.update([1]);
-                hasher.update(text.len().to_le_bytes());
-                hasher.update(text.as_bytes());
-            }
-            None => hasher.update([0]),
-        }
-    }
-    hex(&hasher.finalize()[..16])
-}
-
-/// Lowercase hex of some bytes.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push(char::from(DIGITS[usize::from(b >> 4)]));
-        s.push(char::from(DIGITS[usize::from(b & 0xf)]));
-    }
-    s
 }
 
 /// A `next_cursor` from `items`, the (published, id) of the last item sent,

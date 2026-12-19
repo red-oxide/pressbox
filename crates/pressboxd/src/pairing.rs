@@ -17,7 +17,10 @@ use anyhow::Result;
 use pressbox_api::{Approved, NewDevice, PairApproved, PairStart, PendingPairing};
 use sha2::{Digest, Sha256};
 
-use crate::db::{AuthUser, Db, hex};
+use crate::{
+    db::{AuthUser, Db},
+    parse::hex,
+};
 
 /// How long a pairing request stays valid.
 pub const TTL: i64 = 10 * 60;

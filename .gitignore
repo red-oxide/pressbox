@@ -7,3 +7,9 @@ result-*
 .direnv
 /site/public
 __pycache__/
+
+# Fuzzing: what `just fuzz` makes.
+/fuzz/Cargo.lock
+/fuzz/artifacts
+/fuzz/corpus
+/fuzz/target

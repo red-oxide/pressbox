@@ -79,7 +79,9 @@ pressbox/
 │   │       ├── main.rs            startup, scheduler, status line
 │   │       ├── config.rs          pressbox.toml: feeds, users, paths
 │   │       ├── db.rs              SQLite schema, migrations, queries
-│   │       ├── fetch.rs           polling, backoff, parsing, full articles
+│   │       ├── fetch.rs           polling, backoff, redirects, full articles
+│   │       ├── parse.rs           RSS, Atom and JSON Feed into items
+│   │       ├── media.rs           podcast tags, chapters, transcripts
 │   │       ├── sanitize.rs        HTML cleaning, search text
 │   │       ├── api.rs             HTTP API for clients (/api/v1)
 │   │       ├── admin.rs           control-socket API for pressboxctl
@@ -105,6 +107,7 @@ pressbox/
 ├── modules/
 │   ├── nixos.nix                  services.pressbox (AGPL-3.0-only)
 │   └── home-manager.nix           programs.pressbox
+├── fuzz/                          cargo-fuzz targets for the parsers
 ├── contrib/                       for servers not on NixOS: example pressbox.toml,
 │                                  systemd unit, Quadlet, compose file
 ├── nix/                           flake-parts modules, loaded by devfmt
@@ -116,7 +119,7 @@ pressbox/
 │   └── devshell.nix               nix develop
 ├── assets/                        logo and app icon (CC-BY-SA-4.0)
 ├── LICENSES/                      license texts (REUSE)
-├── .github/workflows/             flake check, cargo-deny, image, lock updates
+├── .github/workflows/             flake check, cargo-deny, image, fuzzing, updates
 ├── flake.nix, Cargo.toml, REUSE.toml, justfile
 ├── docs/                          user documentation: server, pairing, clients, API
 │                                  (and openapi.json, generated)
@@ -144,6 +147,7 @@ just check           # nix flake check: builds, module checks, NixOS VM test,
                      # coverage
 just verify          # all of the above, as CI does
 just coverage        # line coverage per file; fails below 95%, as CI does
+just fuzz feed 60    # fuzz feed parsing for a minute; nightly in CI
 ```
 
 `cargo deny` also runs in CI on every push and weekly, so a new advisory against

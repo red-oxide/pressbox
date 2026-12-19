@@ -959,10 +959,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
-    use crate::{
-        config::Config,
-        db::{Db, NewItem},
-    };
+    use crate::{config::Config, db::Db, parse::NewItem};
 
     const T: Option<&str> = Some("static-token");
 

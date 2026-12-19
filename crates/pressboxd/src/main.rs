@@ -21,6 +21,7 @@ mod fetch;
 mod media;
 mod openapi;
 mod pairing;
+mod parse;
 mod sanitize;
 mod systemd;
 
@@ -794,8 +795,8 @@ mod tests {
             let state = state.clone();
             std::thread::spawn(move || {
                 let mut db = state.db();
-                let items: Vec<db::NewItem> = (0..200)
-                    .map(|n| db::NewItem {
+                let items: Vec<parse::NewItem> = (0..200)
+                    .map(|n| parse::NewItem {
                         guid: n.to_string(),
                         title: format!("item {n}"),
                         url: None,
