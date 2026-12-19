@@ -405,11 +405,13 @@ impl App {
                     self.since = None;
                     continue;
                 };
-                self.since = Some(changes.next.clone());
                 if changes.reset {
+                    self.since = Some(changes.next);
                     return self.load_lists(backend);
                 }
                 self.apply(&changes, backend)?;
+                // Only now: had anything failed, they are asked for again.
+                self.since = Some(changes.next);
                 if !changes.more {
                     return Ok(());
                 }

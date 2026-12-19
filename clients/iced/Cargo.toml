@@ -15,8 +15,8 @@ version.workspace      = true
 workspace = true
 
 [dependencies]
-anyhow    = "1.0.104"
-dirs      = "7.0.0"
+anyhow = "1.0.104"
+dirs = "7.0.0"
 gstreamer = "0.23"
 html2text = "0.17.4"
 iced = { version = "0.14.0", features = ["image-without-codecs", "tokio"] }
