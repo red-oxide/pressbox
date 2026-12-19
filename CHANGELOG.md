@@ -119,6 +119,9 @@ own releases.
 - The parsers for feeds, chapters and transcripts are fuzzed every night, and on
   pull requests that touch them (`just fuzz`).
 
+- Dependabot opens a weekly pull request that updates `Cargo.lock`, as it does
+  for GitHub Actions.
+
 - `just demo` (`demo/demo.py`) runs pressboxd against made-up feeds (news, a
   blog and a podcast with chapters and a transcript), with a throwaway database
   and the static token `demo-token`, so screenshots and client testing show no

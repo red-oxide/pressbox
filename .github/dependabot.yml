@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
 # SPDX-License-Identifier: GPL-3.0-only
 
-# Actions are pinned to commits, so a moved tag can't change what CI runs;
-# this keeps the pins (and the version comments beside them) up to date.
 version: 2
 updates:
+  # Actions are pinned to commits, so a moved tag can't change what CI runs;
+  # this keeps the pins (and the version comments beside them) up to date.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -13,4 +13,21 @@ updates:
       prefix: "chore"
     groups:
       actions:
+        patterns: ["*"]
+
+  # Cargo.lock only, as `cargo update` would: the versions Cargo.toml asks for
+  # stay as they are, and the crates ours depend on move too. One pull request
+  # a week, so CI (cargo-deny included) runs once for all of them. Dependabot
+  # opens it, since a workflow's token can't in this organization.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
+    commit-message:
+      prefix: "chore"
+    groups:
+      cargo:
         patterns: ["*"]
