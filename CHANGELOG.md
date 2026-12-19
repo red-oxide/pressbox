@@ -34,10 +34,27 @@ own releases.
 
 ### Docs
 
+- Running the server without NixOS, in `docs/manual.md`: every `pressbox.toml`
+  key, the container image, and a systemd unit, with the files to copy in
+  `contrib/`.
+
 - How to restore a backup, in `docs/server.md`: stopping the service, swapping
   the database, and what changes when it starts on the restored copy.
 
 ### Server
+
+- A container image, `ghcr.io/red-oxide/pressbox`, for x86_64 and aarch64, with
+  `pressboxd` and `pressboxctl`. It is built with Nix, runs as a user other than
+  root, and is published with each release. `contrib/` has a Quadlet and a
+  compose file for it.
+
+- pressboxd can take its own backups: a `[backup]` section with `schedule`
+  (`hourly`, `daily` or `weekly`) and `keep`. The NixOS module still uses a
+  systemd timer. A backup cut short no longer leaves a broken file that looks
+  like a good one.
+
+- `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
+  `pressbox.toml`, and the OPML commands read standard input with `-`.
 
 - `tokenUser` (`token_user`) picks the user the static token signs in as, so it
   can be shared without admin rights; unset, it is still the first admin, and

@@ -1,6 +1,6 @@
 +++
 title = "pressbox"
-description = "A self-hosted feed reader whose feeds and users are declared in NixOS, with terminal, desktop, iPhone and Android clients."
+description = "A self-hosted feed reader whose feeds and users are declared in NixOS or a TOML file, with terminal, desktop, iPhone and Android clients."
 +++
 
 <!--
@@ -9,8 +9,8 @@ SPDX-License-Identifier: GPL-3.0-only
 -->
 
 A self-hosted RSS, Atom and JSON Feed reader. You declare your feeds, and the
-people reading them, in your NixOS configuration. A small Rust server fetches
-them, and every client shares the same read and starred state, podcast
+people reading them, in your NixOS configuration, or in a TOML file for the
+container image. A small Rust server fetches them, and every client shares the same read and starred state, podcast
 positions and Up Next queue through its API:
 
 - **pressbox**, a terminal reader, and **pressbox-iced**, a desktop app, for
@@ -30,7 +30,7 @@ shared secret.
 
 ## Get started
 
-The [guide](@/guide/_index.md) goes from an empty NixOS host to reading on every
+The [guide](@/guide/_index.md) goes from an empty host to reading on every
 client: [install the server](@/guide/install.md),
 [declare feeds and users](@/guide/configure.md),
 [pair a device](@/guide/pairing.md), then set up the

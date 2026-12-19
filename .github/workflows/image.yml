@@ -1,0 +1,181 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Builds the server's OCI image (nix/image.nix) for x86_64 and aarch64 and runs
+# it with Podman, using the files people are told to copy from contrib/. On a
+# release tag (`just release` pushes it), publishes ghcr.io/red-oxide/pressbox.
+name: Image
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "contrib/**"
+      - "nix/image.nix"
+      - "nix/packages.nix"
+      - "nix/rust.nix"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".tack/**"
+      - ".github/workflows/image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/red-oxide/pressbox
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the server and its image
+        run: |
+          nix build --accept-flake-config --print-build-logs .#pressboxd --out-link server
+          nix build --accept-flake-config --print-build-logs .#image --out-link image
+          ./image > pressbox-${{ matrix.arch }}.tar
+
+      - name: Check the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(./server/bin/pressboxd --version | awk '{ print $2 }')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::this is pressboxd $version, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Run the image as a Quadlet
+        run: |
+          podman load --input pressbox-${{ matrix.arch }}.tar
+          version=$(./server/bin/pressboxd --version | awk '{ print $2 }')
+          podman tag "$IMAGE:$version" "$IMAGE:latest"
+          podman run --rm "$IMAGE" --version
+
+          mkdir -p ~/.config/pressbox ~/.config/containers/systemd
+          sed 's/^listen = .*/listen = "0.0.0.0:8470"/' contrib/pressbox.toml \
+            > ~/.config/pressbox/pressbox.toml
+          cp contrib/pressbox.container ~/.config/containers/systemd/
+          systemctl --user daemon-reload
+          # Returns once pressboxd says it is ready.
+          systemctl --user start pressbox.service
+
+          curl --fail --silent --show-error http://127.0.0.1:8470/health
+          podman healthcheck run pressbox
+          podman exec pressbox pressboxctl status
+          podman exec pressbox pressboxctl add-device ci > /dev/null
+          # At least one of the example's feeds arrives, over HTTPS.
+          timeout 60 sh -c 'until podman logs pressbox 2>&1 | grep -E "fetched [0-9]+ feeds: [1-9]"; do sleep 1; done'
+          # The first scheduled backup, in the volume.
+          data=$(podman volume inspect pressbox-data --format '{{ .Mountpoint }}')
+          podman unshare ls "$data/backups" | grep -E '^pressbox-.*\.db$'
+          # The volume outlives the container.
+          systemctl --user restart pressbox.service
+          podman exec pressbox pressboxctl devices | grep -w ci
+          systemctl --user stop pressbox.service
+
+      - name: Run the server from contrib/pressbox.service
+        run: |
+          sudo install -m 755 server/bin/pressboxd server/bin/pressboxctl /usr/local/bin/
+          sudo install -D -m 644 contrib/pressbox.toml /etc/pressbox/pressbox.toml
+          sudo install -m 644 contrib/pressbox.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start pressbox.service
+          curl --fail --silent --show-error http://127.0.0.1:8470/health
+          sudo /usr/local/bin/pressboxctl status
+          timeout 60 sh -c 'until sudo ls /var/lib/private/pressbox/backups | grep -E "^pressbox-.*\.db$"; do sleep 1; done'
+          sudo systemctl stop pressbox.service
+
+      - name: Show the logs
+        if: failure()
+        run: |
+          systemctl --user status pressbox.service --no-pager || true
+          podman logs pressbox || true
+          journalctl --user --unit pressbox.service --no-pager | tail -50 || true
+          sudo journalctl --unit pressbox.service --no-pager | tail -50 || true
+
+      - name: Keep the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: pressbox-${{ matrix.arch }}.tar
+          retention-days: 1
+
+  # Both architectures as one image, in an OCI archive.
+  combine:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Get the images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+
+      - name: Combine them
+        run: |
+          podman manifest create pressbox
+          for arch in amd64 arm64; do
+            name=$(podman load --quiet --input "pressbox-$arch.tar" | sed 's/^Loaded image: //')
+            podman tag "$name" "localhost/pressbox:$arch"
+            podman untag "$name" "$name"
+            podman manifest add pressbox "containers-storage:localhost/pressbox:$arch"
+          done
+          podman manifest push --all --format oci pressbox oci-archive:pressbox.tar
+          skopeo inspect --raw oci-archive:pressbox.tar | tee index.json
+          jq -e '[.manifests[].platform.architecture] | sort == ["amd64", "arm64"]' index.json
+
+      - name: Keep the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: pressbox.tar
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: combine
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Get the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+
+      - name: Push it to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          printf '%s' "$TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          version=${GITHUB_REF_NAME#v}
+          skopeo copy --all oci-archive:pressbox.tar "docker://$IMAGE:$version"
+          # A fix to an older release doesn't become the latest.
+          newest=$(git ls-remote --tags --refs "$REPOSITORY" 'v*' | sed 's|.*/v||' | sort -V | tail -1)
+          if [ "$version" = "$newest" ]; then
+            skopeo copy --all oci-archive:pressbox.tar "docker://$IMAGE:latest"
+          fi

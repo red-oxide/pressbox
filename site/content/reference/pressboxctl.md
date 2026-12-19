@@ -1,7 +1,7 @@
 +++
 title = "pressboxctl"
 description = "The admin command on the server: users, devices, pairing, backups and OPML."
-weight = 2
+weight = 3
 template = "reference.html"
 
 [extra]

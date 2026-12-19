@@ -6,7 +6,7 @@ template = "reference.html"
 
 [extra]
 source = "docs/server.md"
-links = { "./pairing.md" = "@/guide/pairing.md" }
+links = { "./pairing.md" = "@/guide/pairing.md", "./manual.md" = "@/reference/manual.md" }
 +++
 
 <!--

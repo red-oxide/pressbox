@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# pressboxd as a systemd service, for running it without the NixOS module (which
+# sets up the same thing). Install as /etc/systemd/system/pressbox.service; see
+# docs/manual.md.
+
+[Unit]
+Description=pressbox feed aggregator
+Documentation=https://pressbox.red-oxide.org
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+ExecStart=/usr/local/bin/pressboxd --config /etc/pressbox/pressbox.toml
+Environment=RUST_LOG=pressboxd=info
+# A fixed token, readable by root only, instead of token_file:
+#LoadCredential=token:/etc/pressbox/token
+Restart=on-failure
+RestartSec=5
+
+# A user of its own, made up by systemd. The database and backups are in
+# /var/lib/pressbox, and pressboxctl's socket in /run/pressbox, where only root
+# and the service get in.
+DynamicUser=yes
+StateDirectory=pressbox
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pressbox
+RuntimeDirectory=pressbox
+RuntimeDirectoryMode=0700
+UMask=0077
+
+CapabilityBoundingSet=
+DevicePolicy=closed
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateUsers=yes
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+# Netlink is how pressboxd lists this machine's own addresses, so links in
+# feeds can't reach it. Without it every article is refused.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

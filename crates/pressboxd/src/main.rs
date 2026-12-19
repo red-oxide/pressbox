@@ -245,6 +245,7 @@ struct Server {
     control_path: PathBuf,
     feeds: usize,
     refresh_interval: u64,
+    backup: Option<config::BackupConfig>,
 }
 
 impl Server {
@@ -285,7 +286,7 @@ impl Server {
         info!("listening on {address} with {feeds} feeds; control socket {shown}");
         if state.token.is_none() && state.reader().counts()?.devices == 0 {
             info!(
-                "no devices paired yet: run `pressboxctl pair` on a client, then `pressboxctl approve`"
+                "no devices paired yet: run `pressbox pair` on a client, then `pressboxctl approve`"
             );
         }
         Ok(Self {
@@ -296,6 +297,7 @@ impl Server {
             control_path,
             feeds,
             refresh_interval: config.refresh_interval,
+            backup: config.backup,
         })
     }
 
@@ -309,6 +311,9 @@ impl Server {
         ));
         systemd::spawn_watchdog(state.clone());
         let scheduler = tokio::spawn(schedule(state.clone(), self.refresh_interval));
+        let backups = self
+            .backup
+            .map(|config| tokio::spawn(admin::scheduled_backups(state.clone(), config)));
         let control = axum::serve(self.control, admin::router(state.clone()));
         let control = tokio::spawn(control.into_future());
 
@@ -317,6 +322,9 @@ impl Server {
             .with_graceful_shutdown(shutdown)
             .await;
         scheduler.abort();
+        if let Some(backups) = backups {
+            backups.abort();
+        }
         control.abort();
         let _ = std::fs::remove_file(&self.control_path);
         Ok(served?)
@@ -450,7 +458,7 @@ mod tests {
         let _env = systemd::ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (config, dir) = server_config("serve", "");
+        let (config, dir) = server_config("serve", "[backup]");
         let token = dir.join("token");
         std::fs::write(&token, "static-secret\n").unwrap();
         let config = Config {

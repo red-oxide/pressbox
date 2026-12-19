@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# pressbox as a Podman container that systemd runs (a Quadlet). For your own
+# user, put this in ~/.config/containers/systemd/ and pressbox.toml in
+# ~/.config/pressbox/; see docs/manual.md.
+
+[Unit]
+Description=pressbox feed aggregator
+Documentation=https://pressbox.red-oxide.org
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=pressbox
+Image=ghcr.io/red-oxide/pressbox:latest
+AutoUpdate=registry
+PublishPort=127.0.0.1:8470:8470
+Volume=%E/pressbox/pressbox.toml:/etc/pressbox/pressbox.toml:ro,Z
+Volume=pressbox-data:/var/lib/pressbox
+# pressboxd says when it is ready.
+Notify=true
+HealthCmd=pressboxctl status
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

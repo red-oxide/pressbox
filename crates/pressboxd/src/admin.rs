@@ -23,6 +23,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -41,6 +42,7 @@ use pressbox_api::{
 use crate::{
     AppState,
     api::{self, ApiError, ApiResult, found},
+    config::BackupConfig,
     db::AuthUser,
     fetch::now,
     pairing,
@@ -188,6 +190,16 @@ async fn backup(
     State(state): State<Arc<AppState>>,
     Json(req): Json<BackupRequest>,
 ) -> ApiResult<Json<BackupResult>> {
+    let (path, removed) = back_up(&state, req.keep).await?;
+    Ok(Json(BackupResult {
+        path: path.display().to_string(),
+        removed: removed.iter().map(|p| p.display().to_string()).collect(),
+    }))
+}
+
+/// Writes a backup and deletes all but the newest `keep` (at least one).
+/// Returns the new one and those deleted.
+async fn back_up(state: &Arc<AppState>, keep: u32) -> Result<(PathBuf, Vec<PathBuf>)> {
     let dir = state.backup_dir.clone();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     // Milliseconds keep names unique; they still sort by time.
@@ -197,25 +209,76 @@ async fn backup(
     );
     let path = dir.join(name);
     let target = path.clone();
-    state.write(move |db| db.backup_to(&target)).await?;
-    let removed = prune_backups(&dir, req.keep.max(1))?;
+    // Written under another name first, so one cut short by a restart never
+    // looks like a backup. The writer's lock keeps this to one at a time.
+    let partial = dir.join("partial.db");
+    state
+        .write(move |db| {
+            match std::fs::remove_file(&partial) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", partial.display()));
+                }
+                _ => {}
+            }
+            db.backup_to(&partial)?;
+            std::fs::rename(&partial, &target)
+                .with_context(|| format!("moving the backup to {}", target.display()))
+        })
+        .await?;
+    let removed = prune_backups(&dir, keep.max(1))?;
     tracing::info!("backed up to {}", path.display());
-    Ok(Json(BackupResult {
-        path: path.display().to_string(),
-        removed: removed.iter().map(|p| p.display().to_string()).collect(),
-    }))
+    Ok((path, removed))
 }
 
-/// Deletes all but the newest `keep` backups in `dir`.
-fn prune_backups(dir: &Path, keep: u32) -> Result<Vec<PathBuf>> {
-    let mut backups: Vec<PathBuf> = std::fs::read_dir(dir)?
+/// The longest sleep between looking at whether a backup is due, and how
+/// long a failed one waits to be tried again.
+const BACKUP_CHECK: Duration = Duration::from_secs(3600);
+
+/// How long until the newest backup in `dir` is `period` old: nothing when
+/// there is none. Going by the backups themselves, the schedule carries on
+/// across restarts, and `pressboxctl backup` counts towards it.
+fn backup_due_in(dir: &Path, period: Duration) -> Duration {
+    let newest = backups_in(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.metadata().and_then(|m| m.modified()).ok())
+        .max();
+    newest.map_or(Duration::ZERO, |at| {
+        // A time in the future (the clock was set back) counts as just now.
+        period.saturating_sub(at.elapsed().unwrap_or_default())
+    })
+}
+
+/// Backs up on the configured schedule, for as long as it is polled.
+pub async fn scheduled_backups(state: Arc<AppState>, config: BackupConfig) {
+    loop {
+        let due = backup_due_in(&state.backup_dir, config.schedule.period());
+        let mut wait = due.min(BACKUP_CHECK);
+        if due.is_zero()
+            && let Err(e) = back_up(&state, config.keep).await
+        {
+            tracing::error!("backing up: {e:#}");
+            wait = BACKUP_CHECK;
+        }
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// The backups in `dir`, in no particular order.
+fn backups_in(dir: &Path) -> Result<Vec<PathBuf>> {
+    Ok(std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("pressbox-") && n.ends_with(".db"))
         })
-        .collect();
+        .collect())
+}
+
+/// Deletes all but the newest `keep` backups in `dir`.
+fn prune_backups(dir: &Path, keep: u32) -> Result<Vec<PathBuf>> {
+    let mut backups = backups_in(dir)?;
     // The names sort by time.
     backups.sort_unstable_by(|a, b| b.cmp(a));
     let old = backups.split_off(backups.len().min(keep as usize));
@@ -506,6 +569,76 @@ mod tests {
         assert_ne!(second.path, first.path);
         assert_eq!(second.removed, [first.path], "keep 0 still keeps one");
         assert!(Path::new(&second.path).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Backups in `dir` once there are `n`, or after two seconds.
+    async fn wait_for_backups(dir: &Path, n: usize) -> Vec<PathBuf> {
+        for _ in 0..200 {
+            if backups_in(dir).is_ok_and(|b| b.len() >= n) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        backups_in(dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn backs_up_on_schedule() {
+        let dir = temp_dir("scheduled");
+        let s = state("", &dir);
+        let config = Config::parse("[backup]\nkeep = 2").unwrap().backup.unwrap();
+        let day = config.schedule.period();
+        assert!(backup_due_in(&dir, day).is_zero(), "none yet");
+
+        // Cut short earlier: not a backup, and no obstacle to one.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("partial.db"), "half a database").unwrap();
+        assert!(backup_due_in(&dir, day).is_zero());
+
+        let running = tokio::spawn(scheduled_backups(s.clone(), config));
+        let first = wait_for_backups(&dir, 1).await;
+        assert_eq!(first.len(), 1);
+        assert!(!dir.join("partial.db").exists());
+        running.abort();
+
+        // After a restart the next one waits its turn.
+        let due = backup_due_in(&dir, day);
+        assert!(due > day - Duration::from_secs(60) && due <= day, "{due:?}");
+        let running = tokio::spawn(scheduled_backups(s.clone(), config));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(backups_in(&dir).unwrap(), first);
+        running.abort();
+
+        // A day later, it is due.
+        let file = std::fs::File::options()
+            .write(true)
+            .open(&first[0])
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - day)
+            .unwrap();
+        let running = tokio::spawn(scheduled_backups(s, config));
+        assert_eq!(wait_for_backups(&dir, 2).await.len(), 2);
+        running.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_scheduled_backup_is_not_fatal() {
+        let dir = temp_dir("unwritable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = state("", &dir.join("file/backups"));
+        std::fs::write(dir.join("file"), "in the way").unwrap();
+        let config = Config::parse("[backup]").unwrap().backup.unwrap();
+        let backups = scheduled_backups(s.clone(), config);
+        let waiting = tokio::time::timeout(Duration::from_millis(50), backups).await;
+        assert!(waiting.is_err(), "still running, to try again");
+
+        // Nor can it when something other than a file is in the way.
+        let s = state("", &dir);
+        std::fs::create_dir_all(dir.join("partial.db")).unwrap();
+        let error = back_up(&s, 1).await.unwrap_err();
+        assert!(format!("{error:#}").starts_with("removing"), "{error:#}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

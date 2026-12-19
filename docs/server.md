@@ -5,6 +5,8 @@ SPDX-License-Identifier: GPL-3.0-only
 
 ## Server (NixOS)
 
+Not on NixOS? See [Server (other systems)](./manual.md).
+
 Add the flake to your system configuration:
 
 ```nix
@@ -152,7 +154,8 @@ pressboxd integrates with systemd directly:
 - **Socket activation (optional).** With `socketActivation = true`, systemd owns
   the port, so it stays open across restarts.
 
-Outside systemd all of this is skipped and pressboxd runs the same by hand.
+Outside systemd all of this is skipped and pressboxd runs the same by hand; see
+[Server (other systems)](./manual.md).
 
 ### Restoring a backup
 

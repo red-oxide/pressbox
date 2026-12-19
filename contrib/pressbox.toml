@@ -1,0 +1,76 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# pressboxd's configuration, for running it without the NixOS module. Every
+# setting is here. Lines starting "#: " are off and show an example; the rest
+# are the defaults, except for the feeds and [backup]. See docs/manual.md.
+# Check your changes with `pressboxd --check --config pressbox.toml`.
+
+# Where to listen. In a container this must be "0.0.0.0:8470"; elsewhere, keep
+# it local and put a reverse proxy with HTTPS in front.
+listen = "127.0.0.1:8470"
+
+# Relative paths start from the working directory, which is /var/lib/pressbox
+# in the container image and under contrib/pressbox.service.
+database = "pressbox.db"
+
+# Seconds between fetches of a feed, at least 60; feeds can set their own.
+refresh_interval = 1800
+
+# Items kept per feed. Starred items are never removed.
+max_items_per_feed = 500
+
+# Remove items older than this many days (starred ones stay).
+#: max_age_days = 90
+
+# Set when every client comes through a reverse proxy (or `tailscale serve`),
+# so pairing requests are limited by the address in its X-Forwarded-For.
+behind_proxy = false
+
+# Also fetch what feeds link to (articles, chapters, transcripts) from this
+# machine and private networks. Feeds themselves are always fetched.
+fetch_private_addresses = false
+
+# Let new devices ask to pair. Off, they get in with a token from
+# `pressboxctl add-device`.
+pairing = true
+
+# An optional fixed token for scripts, and the user it signs in as (the first
+# admin if unset).
+#: token_file = "/etc/pressbox/token"
+#: token_user = "anna"
+
+# pressboxctl's socket. By default control.sock in systemd's runtime
+# directory, or else pressbox.sock next to the database.
+#: control_socket = "/run/pressbox/control.sock"
+
+# Where backups go. By default backups/ next to the database.
+#: backup_dir = "/var/lib/pressbox/backups"
+
+# Have pressboxd back up its database: "hourly", "daily" or "weekly". Without
+# this section it only does when you run `pressboxctl backup`.
+[backup]
+schedule = "daily"
+keep = 14
+
+# Feeds everyone gets, by an id of letters, digits, "-" and "_". Only url is
+# required.
+[feeds.lwn]
+url = "https://lwn.net/headlines/rss"
+
+[feeds.nixos]
+url = "https://nixos.org/blog/announcements-rss.xml"
+title = "NixOS"
+tags = ["nix"]
+refresh_interval = 3600
+# Fetch each item's page, for feeds that only carry a summary.
+full_text = false
+
+# People using this server, and the feeds only they get. With none, there is
+# one admin named "default".
+#: [users.chris]
+#: admin = true
+#: [users.chris.feeds.hn]
+#: url = "https://news.ycombinator.com/rss"
+
+#: [users.anna]
