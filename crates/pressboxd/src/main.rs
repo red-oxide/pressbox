@@ -4,7 +4,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -75,6 +75,9 @@ pub struct AppState {
     /// Chapters and transcript URLs that couldn't be fetched or read, and
     /// when, so asking again doesn't fetch them again straight away.
     media_failures: Mutex<HashMap<String, i64>>,
+    /// A lock for each chapters or transcript URL being fetched, so requests
+    /// for the same file share one fetch. Gone once nobody holds it.
+    media_fetches: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl AppState {
@@ -97,6 +100,7 @@ impl AppState {
             backup_dir: PathBuf::from("backups"),
             behind_proxy: false,
             media_failures: Mutex::default(),
+            media_fetches: Mutex::default(),
         })
     }
 
@@ -107,6 +111,22 @@ impl AppState {
             tracing::warn!("forcing a refresh: {e:#}");
         }
         self.refresh.notify_one();
+    }
+
+    /// The lock to hold while fetching the chapters or transcript file at
+    /// `url`.
+    pub fn media_fetch(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut fetches = self
+            .media_fetches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        fetches.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = fetches.get(url).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::default();
+        fetches.insert(url.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     /// Opens `count` read-only connections to the database at `path`.
