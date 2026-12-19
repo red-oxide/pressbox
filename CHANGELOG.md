@@ -22,6 +22,10 @@ own releases.
 
 ### Upgrading
 
+- Take a backup first, with `sudo pressboxctl backup`. The database is upgraded
+  when the new pressboxd first starts, and 26.0.0 can't open it after that, so
+  going back means restoring the backup (see `docs/server.md`).
+
 - Flakes using pressbox should drop any `pressbox.inputs.*.follows`: its inputs
   are pinned with tack now, so there is nothing to follow (see Project).
 
