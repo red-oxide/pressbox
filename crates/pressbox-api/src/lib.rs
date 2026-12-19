@@ -9,6 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
+mod sync;
+
 /// A feed declared in the server configuration, with its current state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

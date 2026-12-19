@@ -125,11 +125,25 @@ own releases.
 
 ### Clients
 
+- Lists in the desktop and terminal clients follow the server: new items, and
+  what you read, star or queue on another device, show up within a second or so.
+  They ask only for what changed instead of loading everything again.
+
+- Both clients list the devices signed in and sign them out (`D` in the terminal,
+  Devices in the sidebar), and ask for feeds by their address (`F`, Ask for a
+  feed).
+
 - The desktop and terminal clients show the server's own error message, such as
   "pairing is turned off on this server", instead of only the HTTP status. When
   pairing is off, they point to `pressboxctl add-device`.
 
 ### Desktop client
+
+- Shows feeds' and episodes' artwork, from the server rather than the feeds' own
+  hosts. The system's media controls get it as a file.
+
+- Signing out revokes the token on the server, not only here, and saves where the
+  episode playing was stopped.
 
 - `PRESSBOX_SERVER` and `PRESSBOX_TOKEN_FILE` override `client.json`, as they
   already did for the terminal client.

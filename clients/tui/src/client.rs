@@ -3,13 +3,18 @@
 
 //! Blocking HTTP client for the pressbox API, plus client configuration.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery,
-    MarkRead, Me, PairApproved, PairRequest, PairStart, PendingPairing, Position, Queue,
-    QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed,
+    FeedRequest, Flag, Item, ItemPage, ItemQuery, MarkRead, Me, NewFeedRequest, PairApproved,
+    PairRequest, PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript, Updated,
+    Version,
 };
 use serde::Deserialize;
 
@@ -49,6 +54,13 @@ impl ClientConfig {
     }
 }
 
+/// Finding a feed's address can take the server this long.
+const FIND_FEEDS: Duration = Duration::from_secs(60);
+/// How long one connection for events is kept. It is opened again after that,
+/// in case it died without either side noticing (a suspended laptop, say).
+const WATCH: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::blocking::Client,
     base: String,
@@ -193,6 +205,100 @@ impl Client {
         }
         let updated: Updated = Self::send_checked(resp)?.json()?;
         Ok(updated.updated)
+    }
+
+    /// What changed since `since`, or (without it) where to start from.
+    /// `None` from a server too old to say.
+    pub fn changes(&self, since: Option<&str>) -> Result<Option<Changes>> {
+        let query = ChangesQuery {
+            since: since.map(str::to_owned),
+            limit: None,
+        };
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/changes")
+            .query(&query)
+            .send()?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(Self::send_checked(resp)?.json()?))
+    }
+
+    /// Calls `changed` each time the server says something did, until the
+    /// connection ends or `changed` returns false. Returns whether there is
+    /// any use in connecting again.
+    pub fn watch(&self, mut changed: impl FnMut() -> bool) -> Result<bool> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/events")
+            .timeout(WATCH)
+            .send()?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        // Each event has one line of data. What it says is of no use here: the
+        // changes themselves are asked for.
+        for line in BufReader::new(Self::send_checked(resp)?).lines() {
+            if line?.starts_with("data:") && !changed() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The devices signed in: everyone's for an admin.
+    pub fn devices(&self) -> Result<Vec<Device>> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/devices")
+            .send()?;
+        Ok(Self::supported(resp, "list devices")?.json()?)
+    }
+
+    /// Signs a device out.
+    pub fn remove_device(&self, name: &str) -> Result<()> {
+        // A device's name can have anything in it.
+        let mut url = reqwest::Url::parse(&format!("{}/api/v1/devices", self.base))?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(name);
+        }
+        let path = url.as_str().strip_prefix(&self.base).unwrap_or_default();
+        Self::send(self.request(reqwest::Method::DELETE, path))?;
+        Ok(())
+    }
+
+    /// The feeds asked for and not followed yet: everyone's for an admin.
+    pub fn feed_requests(&self) -> Result<Vec<FeedRequest>> {
+        let resp = self
+            .request(reqwest::Method::GET, "/api/v1/feed-requests")
+            .send()?;
+        Ok(Self::supported(resp, "ask for feeds")?.json()?)
+    }
+
+    /// Asks for the feeds at `url`, which takes a while.
+    pub fn request_feed(&self, url: &str) -> Result<FeedRequest> {
+        let request = self
+            .request(reqwest::Method::POST, "/api/v1/feed-requests")
+            .timeout(FIND_FEEDS)
+            .json(&NewFeedRequest {
+                url: url.to_owned(),
+            });
+        Ok(Self::send(request)?.json()?)
+    }
+
+    pub fn remove_feed_request(&self, id: i64) -> Result<()> {
+        let path = format!("/api/v1/feed-requests/{id}");
+        Self::send(self.request(reqwest::Method::DELETE, &path))?;
+        Ok(())
+    }
+
+    /// As [`Self::send_checked`], for a route older servers don't have.
+    fn supported(
+        resp: reqwest::blocking::Response,
+        what: &str,
+    ) -> Result<reqwest::blocking::Response> {
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            bail!("the server is too old to {what}; upgrade pressboxd");
+        }
+        Self::send_checked(resp)
     }
 
     pub fn refresh(&self) -> Result<()> {
@@ -527,5 +633,84 @@ mod tests {
             assert!(token.ends_with("pressbox/token"));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn devices_and_feed_requests() {
+        let request =
+            r#"{"id":4,"user":"chris","url":"https://a.example","feeds":[],"requested":0}"#;
+        let (base, requests) = server(vec![
+            (
+                200,
+                r#"[{"name":"my phone","user":"chris","created":0,"last_seen":null}]"#,
+            ),
+            (204, ""),
+            (404, "{}"),
+            (200, &format!("[{request}]")),
+            (201, request),
+            (400, r#"{"error":"no feeds found there"}"#),
+            (204, ""),
+            (404, "{}"),
+        ]);
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        assert_eq!(client.devices().unwrap()[0].name, "my phone");
+        client.remove_device("my phone/2?").unwrap();
+        let old = client.devices().unwrap_err();
+        assert!(old.to_string().contains("too old to list devices"), "{old}");
+        assert_eq!(client.feed_requests().unwrap()[0].id, 4);
+        assert_eq!(client.request_feed("a.example").unwrap().id, 4);
+        let none = client.request_feed("b.example").unwrap_err();
+        assert_eq!(none.to_string(), "no feeds found there");
+        client.remove_feed_request(4).unwrap();
+        assert!(client.feed_requests().is_err());
+        let lines: Vec<String> = requests
+            .iter()
+            .map(|r| {
+                r.lines()
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(" http/1.1")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(lines[1], "delete /api/v1/devices/my%20phone%2f2%3f");
+        assert_eq!(lines[6], "delete /api/v1/feed-requests/4");
+    }
+
+    #[test]
+    fn follows_changes() {
+        let (base, requests) = server(vec![
+            (
+                200,
+                r#"{"items":[],"removed":[],"next":"n2","more":false,"reset":false}"#,
+            ),
+            (404, "{}"),
+            (
+                200,
+                ": hello\n\nevent: change\ndata: {}\n\nevent: change\ndata: {}\n\n",
+            ),
+            (200, "event: change\ndata: {}\n\n"),
+            (404, "{}"),
+            (500, "{}"),
+        ]);
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        assert_eq!(client.changes(Some("n1")).unwrap().unwrap().next, "n2");
+        assert!(
+            requests
+                .recv()
+                .unwrap()
+                .starts_with("get /api/v1/changes?since=n1 ")
+        );
+        assert_eq!(client.changes(None).unwrap(), None, "an older server");
+        let mut heard = 0;
+        let again = client.watch(|| {
+            heard += 1;
+            true
+        });
+        assert!(again.unwrap(), "the connection ended: worth another");
+        assert_eq!(heard, 2);
+        assert!(!client.watch(|| false).unwrap(), "nobody is listening");
+        assert!(!client.watch(|| true).unwrap(), "an older server");
+        assert!(client.watch(|| true).is_err());
     }
 }

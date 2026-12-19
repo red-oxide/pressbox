@@ -3,14 +3,17 @@
 
 //! The application: state, messages and updates. The layout is in `ui.rs`.
 
+use std::{path::PathBuf, time::Duration};
+
 use iced::{Subscription, Task, Theme, keyboard};
 use pressbox_api::{
-    Chapter, Chapters, Feed, Item, ItemPage, ItemQuery, Me, PairApproved, PairStart, Transcript,
-    Version,
+    Changes, Chapter, Chapters, Device, Feed, FeedRequest, Item, ItemPage, ItemQuery, Me,
+    PairApproved, PairStart, Transcript, Version,
 };
 
 use crate::{
     api::{self, Client},
+    artwork::{self, Artwork},
     config::{self, ClientConfig, Session},
     controls::{self, MediaKey, Remote},
     player::{self, Loaded, Player, PlayerState},
@@ -23,6 +26,8 @@ const PAGE: u32 = 50;
 const SAVE_EVERY: u32 = 15;
 /// Stopping this close to the end (seconds) counts as finishing.
 const NEAR_END: f64 = 30.0;
+/// How often the server is asked for changes it didn't tell of.
+const SYNC: Duration = Duration::from_secs(60);
 /// The speeds the speed button steps through.
 pub const SPEEDS: [f64; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 0.75];
 
@@ -61,6 +66,23 @@ pub enum Source {
     UpNext,
     Feed(String),
     Tag(String),
+}
+
+/// What can show in place of the article.
+pub enum Panel {
+    /// The devices signed in, once loaded.
+    Devices(Option<Vec<Device>>),
+    /// The feeds asked for, once loaded.
+    Requests(Option<Vec<FeedRequest>>),
+}
+
+/// Something in a panel to remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    /// Signs the device out.
+    Device(String),
+    /// Takes the feed request back.
+    Request(i64),
 }
 
 /// A change to Up Next, about the open article's episode.
@@ -110,9 +132,26 @@ pub struct Reader {
     playback_generation: u64,
     /// Starts a player; tests swap it out.
     load_player: player::Loader,
+    /// Where artwork is kept for the system's media controls.
+    covers: Option<PathBuf>,
     /// Connects to the system's media controls; tests swap it out.
     start_remote: fn() -> Option<Box<dyn Remote>>,
     remote: Option<Box<dyn Remote>>,
+    /// Where to ask for changes from; `None` before the first load, or if the
+    /// server is too old to say what changed.
+    since: Option<String>,
+    /// Asking for changes now.
+    syncing: bool,
+    /// Something changed while they couldn't be asked for.
+    stale: bool,
+    pub artwork: Artwork,
+    pub panel: Option<Panel>,
+    /// The entry whose removal waits for a second press.
+    pub confirming: Option<Entry>,
+    /// The address being typed, of a feed to ask for.
+    pub request_url: String,
+    /// The server is looking for that feed.
+    pub requesting: bool,
 }
 
 /// The episode playing (or loading).
@@ -228,6 +267,30 @@ pub enum Message {
     /// What the server kept of a new queue.
     QueueSet(api::Result<Vec<Item>>),
 
+    // Keeping up with the server
+    /// Where changes are counted from, asked for before the lists are.
+    Began(api::Result<Option<Changes>>),
+    /// The server said something changed, or it is time to ask.
+    Changed,
+    Synced(api::Result<Option<Changes>>),
+    ImageLoaded(String, Option<iced::widget::image::Handle>),
+    /// The URL of the episode's artwork, for the system's media controls.
+    CoverReady(u64, Option<String>),
+
+    // Devices and feed requests
+    OpenDevices,
+    DevicesLoaded(api::Result<Vec<Device>>),
+    OpenRequests,
+    RequestsLoaded(api::Result<Vec<FeedRequest>>),
+    RequestUrlChanged(String),
+    RequestFeed,
+    Requested(api::Result<FeedRequest>),
+    /// Removes an entry, the second time it is pressed.
+    Remove(Entry),
+    Removed(Entry, api::Result<()>),
+    ClosePanel,
+    SignedOut,
+
     ThemeMode(iced::theme::Mode),
 }
 
@@ -269,6 +332,7 @@ impl App {
 
     fn open_reader(&mut self, client: Client) -> Task<Message> {
         let mut reader = Reader::new(client.clone());
+        reader.loading = true;
         let identity = Task::perform(
             {
                 let client = client.clone();
@@ -280,9 +344,9 @@ impl App {
             },
             Message::Identity,
         );
-        let items = reader.reload();
         self.screen = Screen::Reader(Box::new(reader));
-        Task::batch([identity, load_feeds(&client), load_queue(&client), items])
+        let began = Task::perform(client.changes(None), Message::Began);
+        Task::batch([identity, began])
     }
 
     pub fn title(&self) -> String {
@@ -321,11 +385,18 @@ impl App {
         };
         // While playing, follow the player about once a second.
         let tick = if playing {
-            iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::PlayerTick)
+            iced::time::every(Duration::from_secs(1)).map(|_| Message::PlayerTick)
         } else {
             Subscription::none()
         };
-        Subscription::batch([mode, keys, tick])
+        let changes = match &self.screen {
+            Screen::Reader(r) => Subscription::batch([
+                Subscription::run_with(Server(r.client.clone()), |server| changes(&server.0)),
+                iced::time::every(SYNC).map(|_| Message::Changed),
+            ]),
+            Screen::Setup(_) => Subscription::none(),
+        };
+        Subscription::batch([mode, keys, tick, changes])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -400,12 +471,16 @@ impl App {
             },
             Screen::Reader(reader) => {
                 if let Message::SignOut = message {
-                    let _ = reader.stop();
+                    // Saves the position first, which takes the token.
+                    let client = reader.client.clone();
+                    let signed_out =
+                        Task::perform(client.sign_out(), |_: api::Result<()>| Message::SignedOut);
+                    let task = reader.stop().chain(signed_out);
                     if let Some(path) = self.config.token_path() {
                         let _ = std::fs::remove_file(path);
                     }
                     self.screen = Screen::Setup(self.new_setup());
-                    return Task::none();
+                    return task;
                 }
                 reader.update(message)
             }
@@ -441,8 +516,17 @@ impl Reader {
             playback: None,
             playback_generation: 0,
             load_player: player::load,
+            covers: artwork::covers(),
             start_remote: controls::start,
             remote: None,
+            since: None,
+            syncing: false,
+            stale: false,
+            artwork: Artwork::default(),
+            panel: None,
+            confirming: None,
+            request_url: String::new(),
+            requesting: false,
         }
     }
 
@@ -488,6 +572,222 @@ impl Reader {
         Task::perform(self.client.clone().items(self.query()), move |r| {
             Message::ItemsLoaded(generation, false, r)
         })
+    }
+
+    /// Asks what changed, unless that is being asked already, or a list is on
+    /// its way that may or may not have it: then once that is done.
+    fn sync(&mut self) -> Task<Message> {
+        if self.syncing || self.loading {
+            self.stale = true;
+            return Task::none();
+        }
+        self.stale = false;
+        let Some(since) = self.since.clone() else {
+            return self.load_lists();
+        };
+        self.syncing = true;
+        Task::perform(self.client.clone().changes(Some(since)), Message::Synced)
+    }
+
+    /// [`Self::sync`], if it was put off.
+    fn catch_up(&mut self) -> Task<Message> {
+        if self.stale && !self.syncing && !self.loading {
+            self.sync()
+        } else {
+            Task::none()
+        }
+    }
+
+    fn load_lists(&mut self) -> Task<Message> {
+        Task::batch([
+            load_feeds(&self.client),
+            load_queue(&self.client),
+            self.reload(),
+        ])
+    }
+
+    fn synced(&mut self, changes: &Changes) -> Task<Message> {
+        if self.loading {
+            // The list on its way may be from before this, so ask for the same
+            // changes again once it is here.
+            self.stale = true;
+            return Task::none();
+        }
+        self.since = Some(changes.next.clone());
+        if changes.reset {
+            return self.load_lists();
+        }
+        let known = || self.items.iter().chain(self.queue.iter().flatten());
+        let counts = changes.counts_changed(known());
+        let mut tasks = Vec::new();
+        if let Some(queue) = &self.queue {
+            match changes.apply_queue(queue, known()) {
+                Some(queue) => self.queue = Some(queue),
+                None => tasks.push(load_queue(&self.client)),
+            }
+        }
+        if self.showing_queue() {
+            self.items = self.queue.clone().unwrap_or_default();
+        } else {
+            let query = self.query();
+            let feeds = &self.feeds;
+            // Which new items match a search is for the server to say.
+            changes.apply(&mut self.items, self.next_cursor.is_none(), |i| {
+                query.q.is_none()
+                    && query.feed.as_ref().is_none_or(|f| *f == i.feed_id)
+                    && query.unread.is_none_or(|unread| unread != i.read)
+                    && query.starred.is_none_or(|starred| starred == i.starred)
+                    && query.tag.as_ref().is_none_or(|tag| {
+                        let feed = feeds.iter().find(|f| f.id == i.feed_id);
+                        feed.is_some_and(|f| f.tags.contains(tag))
+                    })
+            });
+        }
+        for new in &changes.items {
+            let playing = self.playback.as_mut().map(|p| &mut p.item);
+            for old in self.article.iter_mut().chain(playing) {
+                if old.id == new.id {
+                    new.update(old);
+                }
+            }
+        }
+        if counts {
+            tasks.push(load_feeds(&self.client));
+        }
+        if changes.more {
+            self.stale = true;
+        }
+        tasks.push(self.want_artwork());
+        Task::batch(tasks)
+    }
+
+    /// The artwork for an item: its own, or its feed's.
+    pub fn image_id<'a>(&'a self, item: &'a Item) -> Option<&'a str> {
+        let own = item.media.as_ref().and_then(|m| m.image_id.as_deref());
+        own.or_else(|| {
+            let feed = self.feeds.iter().find(|f| f.id == item.feed_id)?;
+            feed.image_id.as_deref()
+        })
+    }
+
+    /// Fetches what artwork is missing for the items showing.
+    fn want_artwork(&mut self) -> Task<Message> {
+        let shown: Vec<String> = self
+            .items
+            .iter()
+            .chain(&self.article)
+            .chain(self.playback.as_ref().map(|p| &p.item))
+            .filter_map(|i| self.image_id(i).map(str::to_owned))
+            .collect();
+        let client = &self.client;
+        Task::batch(self.artwork.want(shown).into_iter().map(|id| {
+            Task::perform(artwork::load(client.clone(), id.clone()), move |image| {
+                Message::ImageLoaded(id.clone(), image)
+            })
+        }))
+    }
+
+    fn panel_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::OpenDevices => {
+                self.panel = Some(Panel::Devices(None));
+                self.confirming = None;
+                Task::perform(self.client.clone().devices(), Message::DevicesLoaded)
+            }
+            Message::OpenRequests => {
+                self.panel = Some(Panel::Requests(None));
+                self.confirming = None;
+                Task::perform(self.client.clone().feed_requests(), Message::RequestsLoaded)
+            }
+            Message::DevicesLoaded(Ok(loaded)) => {
+                if let Some(Panel::Devices(devices)) = self.panel.as_mut() {
+                    *devices = Some(loaded);
+                }
+                Task::none()
+            }
+            Message::RequestsLoaded(Ok(loaded)) => {
+                if let Some(Panel::Requests(requests)) = self.panel.as_mut() {
+                    *requests = Some(loaded);
+                }
+                Task::none()
+            }
+            Message::DevicesLoaded(Err(e)) | Message::RequestsLoaded(Err(e)) => {
+                self.panel = None;
+                self.error = Some(e);
+                Task::none()
+            }
+            Message::RequestUrlChanged(url) => {
+                self.request_url = url;
+                Task::none()
+            }
+            Message::RequestFeed => {
+                let url = self.request_url.trim().to_owned();
+                if url.is_empty() || self.requesting {
+                    return Task::none();
+                }
+                self.requesting = true;
+                Task::perform(self.client.clone().request_feed(url), Message::Requested)
+            }
+            Message::Requested(result) => {
+                self.requesting = false;
+                match result {
+                    Ok(request) => {
+                        self.request_url.clear();
+                        if let Some(Panel::Requests(Some(requests))) = self.panel.as_mut() {
+                            requests.retain(|r| r.id != request.id);
+                            requests.push(request);
+                        }
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+                Task::none()
+            }
+            Message::Remove(entry) => {
+                if self.confirming.as_ref() != Some(&entry) {
+                    self.confirming = Some(entry);
+                    return Task::none();
+                }
+                self.confirming = None;
+                let client = self.client.clone();
+                let removing = entry.clone();
+                Task::perform(
+                    async move {
+                        match removing {
+                            Entry::Device(name) => client.remove_device(name).await,
+                            Entry::Request(id) => client.remove_feed_request(id).await,
+                        }
+                    },
+                    move |r| Message::Removed(entry.clone(), r),
+                )
+            }
+            Message::Removed(entry, Ok(())) => {
+                let this = self.me.as_ref().and_then(|me| me.device.as_ref());
+                if let Entry::Device(name) = &entry
+                    && this == Some(name)
+                {
+                    return Task::done(Message::SignOut);
+                }
+                match (self.panel.as_mut(), entry) {
+                    (Some(Panel::Devices(Some(devices))), Entry::Device(name)) => {
+                        devices.retain(|d| d.name != name);
+                    }
+                    (Some(Panel::Requests(Some(requests))), Entry::Request(id)) => {
+                        requests.retain(|r| r.id != id);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::Removed(_, Err(e)) => {
+                self.error = Some(e);
+                Task::none()
+            }
+            _ => {
+                self.panel = None;
+                self.confirming = None;
+                Task::none()
+            }
+        }
     }
 
     pub fn tags(&self) -> Vec<(String, u32)> {
@@ -583,6 +883,7 @@ impl Reader {
     }
 
     fn open(&mut self, id: i64) -> Task<Message> {
+        self.panel = None;
         self.selected = Some(id);
         self.article = self.items.iter().find(|i| i.id == id).cloned();
         self.article_text = self
@@ -693,22 +994,31 @@ impl Reader {
         if self.remote.is_none() {
             self.remote = (self.start_remote)();
         }
+        let id = self.image_id(&item).map(str::to_owned);
+        let original = media.image.clone().or_else(|| {
+            let feed = self.feeds.iter().find(|f| f.id == item.feed_id)?;
+            feed.image.clone()
+        });
         if let Some(remote) = self.remote.as_mut() {
             let feed = self
                 .feeds
                 .iter()
                 .find(|f| f.id == item.feed_id)
                 .map_or(item.feed_id.as_str(), |f| f.title.as_str());
-            let image = media.image.as_deref().or_else(|| {
-                self.feeds
-                    .iter()
-                    .find(|f| f.id == item.feed_id)
-                    .and_then(|f| f.image.as_deref())
-            });
+            // The server's copy has to be fetched first; see `CoverReady`.
+            let image = original.as_deref().filter(|_| id.is_none());
             remote.now_playing(&item.title, feed, image, media.duration.map(f64::from));
         }
         self.playback_generation += 1;
         let generation = self.playback_generation;
+        let cover = if let Some(id) = id.filter(|_| self.remote.is_some()) {
+            Task::perform(
+                artwork::cover(self.client.clone(), id, original, self.covers.clone()),
+                move |url| Message::CoverReady(generation, url),
+            )
+        } else {
+            Task::none()
+        };
         let state = PlayerState {
             position: f64::from(start),
             duration: media.duration.map(f64::from),
@@ -727,7 +1037,7 @@ impl Reader {
             },
             move |r| Message::PlayerLoaded(generation, r),
         );
-        Task::batch([stopped, loading, fetch_chapters])
+        Task::batch([stopped, loading, fetch_chapters, cover, self.want_artwork()])
     }
 
     /// Stops playing. Played to (near) the end, the episode is marked read
@@ -939,6 +1249,20 @@ impl Reader {
                     }
                 }
             }
+            Message::CoverReady(generation, url) => {
+                let playback = self.playback.as_ref();
+                if let Some(playback) = playback.filter(|_| generation == self.playback_generation)
+                    && let Some(url) = &url
+                {
+                    let item = &playback.item;
+                    let (title, duration) = (&item.title, playback.state.duration);
+                    let feed = self.feed_title(&item.feed_id);
+                    if let Some(remote) = self.remote.as_mut() {
+                        remote.now_playing(title, &feed, Some(url), duration);
+                    }
+                }
+                Task::none()
+            }
             Message::PlayerTick => self.tick(),
             Message::PauseToggle => {
                 if let Some((player, state)) = self.player() {
@@ -1020,7 +1344,10 @@ impl Reader {
             }
             Message::QueueLoaded(Ok(queue)) => {
                 self.queue = queue;
-                Task::none()
+                if self.showing_queue() && !self.loading {
+                    self.items = self.queue.clone().unwrap_or_default();
+                }
+                self.want_artwork()
             }
             Message::Queue(change) => self.change_queue(change),
             Message::QueueSet(Ok(items)) => {
@@ -1028,7 +1355,7 @@ impl Reader {
                     self.items.clone_from(&items);
                 }
                 self.queue = Some(items);
-                Task::none()
+                self.want_artwork()
             }
             Message::QueueLoaded(Err(e)) => {
                 self.error = Some(e);
@@ -1074,6 +1401,39 @@ impl Reader {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Began(changes) => {
+                // The lists say it if the server can't be reached.
+                self.since = changes.ok().flatten().map(|c| c.next);
+                self.load_lists()
+            }
+            Message::Changed => self.sync(),
+            Message::Synced(result) => {
+                self.syncing = false;
+                let task = match result {
+                    Ok(Some(changes)) => self.synced(&changes),
+                    Ok(None) => {
+                        self.since = None;
+                        self.load_lists()
+                    }
+                    // Asked again within a minute.
+                    Err(_) => Task::none(),
+                };
+                Task::batch([task, self.catch_up()])
+            }
+            Message::ImageLoaded(id, image) => {
+                self.artwork.loaded(id, image);
+                self.want_artwork()
+            }
+            Message::OpenDevices
+            | Message::DevicesLoaded(_)
+            | Message::OpenRequests
+            | Message::RequestsLoaded(_)
+            | Message::RequestUrlChanged(_)
+            | Message::RequestFeed
+            | Message::Requested(_)
+            | Message::Remove(_)
+            | Message::Removed(..)
+            | Message::ClosePanel => self.panel_message(message),
             Message::Identity(Ok((me, version))) => {
                 self.me = Some(me);
                 self.version = Some(version);
@@ -1081,7 +1441,7 @@ impl Reader {
             }
             Message::FeedsLoaded(Ok(feeds)) => {
                 self.feeds = feeds;
-                Task::none()
+                self.want_artwork()
             }
             Message::Identity(Err(e))
             | Message::FeedsLoaded(Err(e))
@@ -1094,6 +1454,7 @@ impl Reader {
             }
             Message::Select(source) => {
                 self.source = source;
+                self.panel = None;
                 self.selected = None;
                 self.article = None;
                 self.reload()
@@ -1118,7 +1479,7 @@ impl Reader {
                     }
                     Err(e) => self.error = Some(e),
                 }
-                Task::none()
+                Task::batch([self.want_artwork(), self.catch_up()])
             }
             Message::LoadMore => {
                 let Some(cursor) = self.next_cursor.clone() else {
@@ -1214,11 +1575,7 @@ impl Reader {
                     "Marked {n} item{} as read",
                     if n == 1 { "" } else { "s" }
                 ));
-                Task::batch([
-                    load_feeds(&self.client),
-                    load_queue(&self.client),
-                    self.reload(),
-                ])
+                self.load_lists()
             }
             Message::Refresh => {
                 self.status = Some("Refreshing feeds…".into());
@@ -1226,11 +1583,7 @@ impl Reader {
             }
             Message::Refreshed(Ok(())) => {
                 self.status = None;
-                Task::batch([
-                    load_feeds(&self.client),
-                    load_queue(&self.client),
-                    self.reload(),
-                ])
+                self.load_lists()
             }
             Message::ApproveCodeChanged(s) => {
                 self.approve_code = s.to_uppercase();
@@ -1265,6 +1618,29 @@ impl Reader {
 #[cfg(not(tarpaulin_include))]
 fn open_in_browser(url: &str) -> std::io::Result<()> {
     open::that_detached(url)
+}
+
+/// A client, as what a subscription is for: another server or token is another
+/// subscription.
+struct Server(Client);
+
+impl std::hash::Hash for Server {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.identity().hash(state);
+    }
+}
+
+/// [`Message::Changed`] each time the server says so.
+fn changes(client: &Client) -> impl iced::futures::Stream<Item = Message> + use<> {
+    let client = client.clone();
+    iced::stream::channel(1, async move |mut sender| {
+        client
+            .follow(Duration::from_secs(1), || {
+                // Full: one is waiting already, which is as good.
+                sender.try_send(Message::Changed).is_ok() || !sender.is_closed()
+            })
+            .await;
+    })
 }
 
 fn load_feeds(client: &Client) -> Task<Message> {
@@ -1347,7 +1723,9 @@ mod tests {
     }
 
     fn reader() -> Reader {
-        Reader::new(Client::new("http://127.0.0.1:9", Some("t".into())).unwrap())
+        let mut reader = Reader::new(Client::new("http://127.0.0.1:9", Some("t".into())).unwrap());
+        reader.covers = None;
+        reader
     }
 
     fn feed(id: &str, unread: u32, tags: &[&str]) -> Feed {
@@ -1738,6 +2116,8 @@ mod tests {
         "author":null,"summary":"<p>s</p>","content":"<p>The whole of it.</p>","published":0,
         "read":false,"starred":false}"#;
 
+    const CHANGES: &str = r#"{"items":[],"removed":[],"next":"n1","more":false,"reset":false}"#;
+
     /// A server with everything the reader asks for.
     fn reader_server() -> (String, std::sync::mpsc::Receiver<String>) {
         crate::test_server::routed(vec![
@@ -1748,6 +2128,7 @@ mod tests {
             ),
             ("GET /api/v1/version", 200, r#"{"version":"0.1.0","api":1}"#),
             ("GET /api/v1/feeds", 200, FEEDS),
+            ("GET /api/v1/changes", 200, CHANGES),
             ("GET /api/v1/queue", 200, r#"{"items":[]}"#),
             ("GET /api/v1/items/7", 200, ITEM),
             ("GET /api/v1/items", 200, ONE_PAGE),
@@ -1801,10 +2182,15 @@ mod tests {
         .unwrap();
 
         let (mut app, task) = App::boot_from(Some(path.clone()));
-        // Identity, feeds, Up Next and items, in whatever order they come.
-        let messages = run(task, 4).await;
+        // Who this is and where changes start, then feeds, Up Next and items,
+        // in whatever order they come.
+        let mut messages = run(task, 2).await;
+        let began = answer(&mut app, messages.clone());
+        messages.extend(run(Task::batch(began), 3).await);
+        assert_eq!(reading(&app).since.as_deref(), Some("n1"));
         for wanted in [
             "Identity(Ok",
+            "Began(Ok",
             "FeedsLoaded(Ok",
             "QueueLoaded(Ok",
             "ItemsLoaded(",
@@ -1816,7 +2202,7 @@ mod tests {
                 "{wanted} missing: {messages:?}"
             );
         }
-        let _ = answer(&mut app, messages);
+        let _ = answer(&mut app, messages.split_off(2));
         let reader = reading(&app);
         assert_eq!(reader.me.as_ref().map(|m| m.user.as_str()), Some("chris"));
         assert_eq!(reader.queue, Some(vec![]), "the server has Up Next");
@@ -2576,5 +2962,251 @@ mod tests {
         }
         let space = on_key(press(Key::Named(Named::Space)));
         assert!(matches!(space, Some(Message::Play(false))));
+    }
+
+    fn to(next: &str) -> Changes {
+        Changes {
+            next: next.into(),
+            ..Changes::default()
+        }
+    }
+
+    #[test]
+    fn changes_are_merged_in() {
+        let mut r = reader();
+        let mut tagged = feed("a", 2, &["t"]);
+        tagged.image_id = Some("aa".into());
+        let _ = r.update(Message::Began(Ok(Some(to("1")))));
+        let _ = r.update(Message::Changed);
+        assert!(r.stale && !r.syncing, "waits for the list");
+        let _ = r.update(Message::FeedsLoaded(Ok(vec![tagged])));
+        let _ = r.update(Message::QueueLoaded(Ok(Some(vec![]))));
+        let generation = r.generation;
+        let page = ItemPage {
+            items: vec![item(5, "a"), item(3, "a")],
+            next_cursor: None,
+            next_offset: None,
+        };
+        let _ = r.update(Message::ItemsLoaded(generation, false, Ok(page)));
+        assert!(r.syncing && !r.stale, "and asks then");
+        let _ = r.update(Message::Synced(Ok(Some(to("2")))));
+        assert_eq!((r.since.as_deref(), r.syncing), (Some("2"), false));
+
+        let _ = r.update(Message::OpenItem(3));
+        let mut starred = item(3, "a");
+        (starred.read, starred.starred) = (true, true);
+        let _ = r.update(Message::Synced(Ok(Some(Changes {
+            items: vec![item(6, "a"), item(4, "other"), starred],
+            removed: vec![5],
+            more: true,
+            ..to("3")
+        }))));
+        assert_eq!(ids(&r), [6, 4, 3]);
+        assert!(r.article.as_ref().unwrap().starred);
+        assert!(r.syncing, "there is more");
+        let _ = r.update(Message::Synced(Err("offline".into())));
+        assert_eq!(r.error, None, "it tries again by itself");
+
+        // Only what the list is about, and not into a search.
+        for (source, search, wanted) in [
+            (Source::Tag("t".into()), "", vec![9, 6, 4, 3]),
+            (Source::Feed("b".into()), "", vec![6, 4, 3]),
+            (Source::Starred, "", vec![6, 4, 3]),
+            (Source::All, "rust", vec![6, 4, 3]),
+        ] {
+            r.source = source;
+            r.search = search.into();
+            let before = r.items.clone();
+            let _ = r.update(Message::Synced(Ok(Some(Changes {
+                items: vec![item(9, "a")],
+                ..to("4")
+            }))));
+            assert_eq!(ids(&r), wanted);
+            r.items = before;
+        }
+
+        // Up Next, which the list shows.
+        r.source = Source::UpNext;
+        r.search.clear();
+        let _ = r.update(Message::Synced(Ok(Some(Changes {
+            items: vec![item(8, "a")],
+            queue: Some(vec![8]),
+            ..to("5")
+        }))));
+        assert_eq!(ids(&r), [8]);
+        let _ = r.update(Message::Synced(Ok(Some(Changes {
+            queue: Some(vec![77]),
+            ..to("6")
+        }))));
+        let _ = r.update(Message::QueueLoaded(Ok(Some(vec![item(77, "a")]))));
+        assert_eq!(ids(&r), [77], "one it had to fetch");
+
+        // A list on its way: the same changes are asked for again after.
+        let _ = r.update(Message::Select(Source::All));
+        let _ = r.update(Message::Synced(Ok(Some(to("7")))));
+        assert_eq!((r.since.as_deref(), r.stale), (Some("6"), true));
+        r.loading = false;
+        let _ = r.update(Message::Synced(Ok(Some(Changes {
+            reset: true,
+            ..to("8")
+        }))));
+        assert!(r.loading, "all over again");
+        let _ = r.update(Message::Synced(Ok(None)));
+        assert_eq!(r.since, None, "an older server");
+        r.loading = false;
+        let _ = r.update(Message::Changed);
+        assert!(r.loading && !r.syncing, "the lists again instead");
+    }
+
+    #[tokio::test]
+    async fn hears_of_changes_while_connected() {
+        let (base, _requests) = crate::test_server::routed(vec![(
+            "GET /api/v1/events",
+            200,
+            ": hi\n\nevent: change\ndata: {}\n\n",
+        )]);
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        use iced::futures::StreamExt;
+        let heard: Vec<Message> = changes(&client).take(1).collect().await;
+        assert!(matches!(heard[..], [Message::Changed]));
+        let hash = |client: &Client| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            Server(client.clone()).hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(hash(&client), hash(&client.clone()));
+        assert_ne!(hash(&client), hash(&client.with_token("u".into())));
+    }
+
+    #[test]
+    fn devices_are_signed_out() {
+        let device = |name: &str| Device {
+            name: name.into(),
+            user: "chris".into(),
+            created: 0,
+            last_seen: None,
+        };
+        let mut r = reader();
+        r.me = Some(Me {
+            user: "chris".into(),
+            admin: true,
+            device: Some("pc".into()),
+        });
+        let _ = r.update(Message::OpenDevices);
+        assert!(matches!(r.panel, Some(Panel::Devices(None))));
+        let loaded = vec![device("pc"), device("phone")];
+        let _ = r.update(Message::DevicesLoaded(Ok(loaded)));
+        let phone = Entry::Device("phone".into());
+        let _ = r.update(Message::Remove(phone.clone()));
+        assert_eq!(r.confirming.as_ref(), Some(&phone), "asks first");
+        let _ = r.update(Message::Remove(phone.clone()));
+        assert_eq!(r.confirming, None);
+        let _ = r.update(Message::Removed(phone.clone(), Err("no".into())));
+        assert_eq!(r.error.as_deref(), Some("no"));
+        let _ = r.update(Message::Removed(phone, Ok(())));
+        assert!(matches!(&r.panel, Some(Panel::Devices(Some(d))) if d.len() == 1));
+        let _ = r.update(Message::ClosePanel);
+        assert!(r.panel.is_none());
+        let _ = r.update(Message::OpenDevices);
+        let _ = r.update(Message::DevicesLoaded(Err("too old".into())));
+        assert!(r.panel.is_none() && r.error.as_deref() == Some("too old"));
+    }
+
+    #[tokio::test]
+    async fn signing_this_device_out_signs_out() {
+        let mut r = reader();
+        r.me = Some(Me {
+            user: "chris".into(),
+            admin: false,
+            device: Some("pc".into()),
+        });
+        let task = r.update(Message::Removed(Entry::Device("pc".into()), Ok(())));
+        assert!(matches!(run(task, 1).await[..], [Message::SignOut]));
+
+        // The token is taken back on the server too.
+        let (base, requests) = crate::test_server::routed(vec![("DELETE /api/v1/me", 204, "")]);
+        let (mut app, dir) = setup_app("sign-out");
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        app.screen = Screen::Reader(Box::new(Reader::new(client)));
+        let task = app.update(Message::SignOut);
+        assert!(matches!(run(task, 1).await[..], [Message::SignedOut]));
+        assert_eq!(requests.recv().unwrap(), "DELETE /api/v1/me");
+        let _ = setup(&app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn feeds_are_asked_for() {
+        const REQUEST: &str = r#"{"id":4,"user":"chris","url":"https://a.example",
+            "feeds":[{"url":"https://a.example/feed","format":"RSS"}],"requested":0}"#;
+        let (base, requests) = crate::test_server::routed(vec![
+            ("GET /api/v1/feed-requests", 200, "[]"),
+            ("POST /api/v1/feed-requests", 201, REQUEST),
+            ("DELETE /api/v1/feed-requests/4", 204, ""),
+        ]);
+        let mut r = reader();
+        r.client = Client::new(&base, Some("t".into())).unwrap();
+        let task = r.update(Message::OpenRequests);
+        let [loaded] = run(task, 1).await.try_into().unwrap();
+        let _ = r.update(loaded);
+        let _ = r.update(Message::RequestFeed);
+        assert!(!r.requesting, "nothing typed");
+        let _ = r.update(Message::RequestUrlChanged(" a.example ".into()));
+        let task = r.update(Message::RequestFeed);
+        assert!(r.requesting);
+        let [asked] = run(task, 1).await.try_into().unwrap();
+        let _ = r.update(asked);
+        assert!(r.request_url.is_empty() && !r.requesting);
+        assert!(matches!(&r.panel, Some(Panel::Requests(Some(list))) if list[0].id == 4));
+        let _ = r.update(Message::Remove(Entry::Request(4)));
+        let task = r.update(Message::Remove(Entry::Request(4)));
+        let [removed] = run(task, 1).await.try_into().unwrap();
+        let _ = r.update(removed);
+        assert!(matches!(&r.panel, Some(Panel::Requests(Some(list))) if list.is_empty()));
+        assert_eq!(requests.iter().take(3).count(), 3);
+        let _ = r.update(Message::Requested(Err("no feeds found there".into())));
+        assert_eq!(r.error.as_deref(), Some("no feeds found there"));
+    }
+
+    #[test]
+    fn media_controls_get_the_cover_once_it_is_here() {
+        let (mut r, _fake) = podcast_reader();
+        r.feeds[0].image_id = Some("aa".into());
+        let _ = r.update(Message::OpenItem(1));
+        let _ = r.update(Message::Play(false));
+        let generation = r.playback_generation;
+        let file = Some("file:///cover-aa".to_owned());
+        let _ = r.update(Message::CoverReady(generation - 1, file.clone()));
+        let _ = r.update(Message::CoverReady(generation, None));
+        let _ = r.update(Message::CoverReady(generation, file));
+        assert_eq!(
+            remote(),
+            [
+                "Item 1 / Feed a / None / Some(1000.0)",
+                "Item 1 / Feed a / Some(\"file:///cover-aa\") / Some(1000.0)"
+            ]
+        );
+    }
+
+    #[test]
+    fn artwork_is_the_episodes_or_the_feeds() {
+        let mut r = reader();
+        let mut a = feed("a", 0, &[]);
+        a.image_id = Some("feed".into());
+        r.feeds = vec![a];
+        let post = item(1, "a");
+        let mut episode = item(2, "a");
+        episode.media = Some(pressbox_api::Media {
+            image_id: Some("own".into()),
+            ..Default::default()
+        });
+        assert_eq!(r.image_id(&post), Some("feed"));
+        assert_eq!(r.image_id(&episode), Some("own"));
+        assert_eq!(r.image_id(&item(3, "gone")), None);
+        r.items = vec![post, episode];
+        let _ = r.update(Message::ImageLoaded("feed".into(), None));
+        assert!(r.artwork.get("feed").is_none());
+        assert!(r.artwork.want(vec!["own".into()]).is_empty(), "on its way");
     }
 }

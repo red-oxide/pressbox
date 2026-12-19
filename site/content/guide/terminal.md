@@ -95,7 +95,17 @@ Run `pressbox`. `Enter` opens a feed, then an item; `Esc` goes back.
 | `M` | Mark the selected item and all below it read |
 | `u` | Cycle unread / all / read items |
 | `r` / `R` | Reload from server / ask server to refetch |
+| `D` | Devices signed in, and signing them out |
+| `F` | Ask for a feed, and the ones asked for |
 | `q` | Quit |
+
+The list follows the server: new items, and what you read, star or queue on
+another device, show up within a second or so. An item read elsewhere stays in an
+unread list until you reload it, so nothing moves under you.
+
+`F` asks for a feed by its address or its site's. Feeds are declared on the
+server, so whoever runs it adds the feed; they see the request with
+`pressboxctl requests`.
 
 ### Podcasts
 
