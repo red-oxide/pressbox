@@ -149,6 +149,12 @@ Each feed keeps its newest `maxItemsPerFeed` items. With `maxAgeDays` set, items
 published longer ago are removed too, and not stored when a feed still lists
 them. Starred items are kept either way.
 
+Feed and episode artwork is fetched when a client first asks for it, scaled
+down, and kept in `/var/cache/pressbox`, so clients load small images from the
+server rather than large ones from every podcast's host. Artwork nobody has
+looked at for two months is deleted. The directory isn't backed up and can be
+emptied at any time.
+
 ### systemd
 
 pressboxd integrates with systemd directly:

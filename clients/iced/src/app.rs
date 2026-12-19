@@ -185,7 +185,8 @@ pub enum Message {
     ItemsLoaded(u64, bool, api::Result<ItemPage>),
     LoadMore,
     OpenItem(i64),
-    ItemLoaded(api::Result<Item>),
+    /// Boxed, as an article is far larger than any other message.
+    ItemLoaded(api::Result<Box<Item>>),
     Toggle(Flag),
     Flagged(i64, Flag, bool, api::Result<()>),
     OpenInBrowser,
@@ -589,7 +590,9 @@ impl Reader {
             .as_ref()
             .map(|i| render_html(i.summary.as_deref().unwrap_or_default()))
             .unwrap_or_default();
-        let fetch = Task::perform(self.client.clone().item(id), Message::ItemLoaded);
+        let fetch = Task::perform(self.client.clone().item(id), |item| {
+            Message::ItemLoaded(item.map(Box::new))
+        });
         self.chapters.clear();
         self.transcript = None;
         self.show_transcript = false;
@@ -1146,7 +1149,7 @@ impl Reader {
                         .or(item.summary.as_deref())
                         .unwrap_or_default();
                     self.article_text = render_html(html);
-                    self.article = Some(item);
+                    self.article = Some(*item);
                 }
                 Task::none()
             }
@@ -1361,6 +1364,7 @@ mod tests {
             moved_to: None,
             archived: false,
             image: None,
+            image_id: None,
             medium: None,
             episodes: 0,
             unread_episodes: 0,
@@ -1480,10 +1484,10 @@ mod tests {
         r.items[0].starred = true;
         let mut full = item(2, "a");
         full.content = Some("<p>full text</p>".into());
-        let _ = r.update(Message::ItemLoaded(Ok(full)));
+        let _ = r.update(Message::ItemLoaded(Ok(Box::new(full))));
         assert!(r.article_text.contains("full text"));
         assert!(r.article.as_ref().unwrap().starred);
-        let _ = r.update(Message::ItemLoaded(Ok(item(1, "a"))));
+        let _ = r.update(Message::ItemLoaded(Ok(Box::new(item(1, "a")))));
         assert_eq!(r.article.as_ref().unwrap().id, 2, "not the open item");
 
         let _ = r.update(Message::Toggle(Flag::Starred));

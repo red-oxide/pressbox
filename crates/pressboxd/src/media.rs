@@ -149,6 +149,8 @@ fn rss_item(item: Node<'_, '_>, base: Option<&Url>, language: Option<&str>) -> O
         image: child(item, Some(&[ITUNES]), "image")
             .and_then(|i| i.attribute("href"))
             .and_then(|u| media_url(u, base)),
+        // Not from the feed: added when an item is read from the database.
+        image_id: None,
         season: either("season"),
         episode: either("episode"),
         chapters,

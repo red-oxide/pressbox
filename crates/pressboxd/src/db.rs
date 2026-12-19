@@ -21,6 +21,7 @@ use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
 use crate::{
     config::Config,
+    images,
     parse::{NewItem, hash_fields, media_json},
     sanitize,
 };
@@ -313,6 +314,14 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (user_id, url)
     );
     ",
+    // 15: the artwork URLs feeds gave, by the id clients ask for them with.
+    // `list_images` then adds those of the feeds and items there already are.
+    r"
+    CREATE TABLE images (
+        id  TEXT PRIMARY KEY,
+        url TEXT NOT NULL
+    ) WITHOUT ROWID;
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -457,6 +466,7 @@ impl Db {
             match number {
                 2 => self.reindex_all()?,
                 4 => self.rebuild_search()?,
+                15 => self.list_images()?,
                 _ => {}
             }
         }
@@ -468,6 +478,35 @@ impl Db {
             bail!("database is inconsistent after migrating (table {table})");
         }
         Ok(())
+    }
+
+    /// Gives the artwork of every stored feed and item its id. Run once when
+    /// upgrading from a version without `images`.
+    fn list_images(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let urls: Vec<String> = tx
+            .prepare(
+                "SELECT image FROM sources WHERE image IS NOT NULL
+                 UNION
+                 SELECT json_extract(media, '$.image') FROM items
+                 WHERE json_extract(media, '$.image') IS NOT NULL",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for url in urls {
+            add_image(&tx, &url)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The artwork URL an id stands for.
+    pub fn image_url(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT url FROM images WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
     }
 
     /// Re-sanitizes every stored item and rebuilds the search index. Run once
@@ -962,6 +1001,9 @@ impl Db {
                     result.moved_to,
                 ],
             )?;
+            if let Some(image) = &result.image {
+                add_image(&self.conn, image)?;
+            }
         }
         Ok(())
     }
@@ -1034,6 +1076,7 @@ impl Db {
                     .optional()?;
                 let digest = digest(item);
                 let media = media_json(item.media.as_ref());
+                let image = item.media.as_ref().and_then(|m| m.image.as_deref());
                 let (id, article) = match stored {
                     None => {
                         inserted += 1;
@@ -1082,6 +1125,9 @@ impl Db {
                         (id, article)
                     }
                 };
+                if let Some(image) = image {
+                    add_image(&tx, image)?;
+                }
                 let body = match article {
                     Some(article) => sanitize::text(&article),
                     None => search_body(item.summary.as_deref(), item.content.as_deref()),
@@ -1173,6 +1219,7 @@ impl Db {
                 last_fetched: r.get(7)?,
                 last_error: r.get(8)?,
                 archived: r.get(9)?,
+                image_id: r.get::<_, Option<String>>(10)?.map(|url| images::id(&url)),
                 image: r.get(10)?,
                 medium: r.get(11)?,
                 episodes: r.get(12)?,
@@ -1946,6 +1993,13 @@ enum Write {
     NoItem,
 }
 
+/// Lets clients ask for the artwork at `url`, by its id.
+fn add_image(conn: &Connection, url: &str) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO images (id, url) VALUES (?1, ?2)")?
+        .execute([&images::id(url), url])?;
+    Ok(())
+}
+
 /// Records that a user's queue changed, and returns the change's number.
 fn record_queue_change(conn: &Connection, user: i64) -> Result<i64> {
     conn.execute(
@@ -2025,7 +2079,11 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         // is left out rather than failing the list.
         media: r
             .get::<_, Option<String>>(9)?
-            .and_then(|m| serde_json::from_str(&m).ok()),
+            .and_then(|m| serde_json::from_str::<Media>(&m).ok())
+            .map(|media| Media {
+                image_id: media.image.as_deref().map(images::id),
+                ..media
+            }),
         position: r.get(10)?,
         content: r.get(11)?,
     })
@@ -3308,6 +3366,27 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, [None, Some("<p>article</p>".to_owned()), None]);
+    }
+
+    #[test]
+    fn migration_15_lists_the_artwork_there_is() {
+        let (mut db, chris, _) = two_users();
+        let url = db.feeds(chris).unwrap()[0].url.clone();
+        let mut one = episode("e", 1);
+        one.media.as_mut().unwrap().image = Some("https://a.example/e.jpg".into());
+        db.upsert_items(&url, 1, &[one, item("plain", Some(1))])
+            .unwrap();
+        db.break_with(&format!(
+            "UPDATE sources SET image = 'https://a.example/f.jpg' WHERE url = '{url}';
+             DROP TABLE images;"
+        ));
+        db.conn.execute_batch(MIGRATIONS[14]).unwrap();
+        db.list_images().unwrap();
+        for art in ["https://a.example/e.jpg", "https://a.example/f.jpg"] {
+            let found = db.image_url(&images::id(art)).unwrap();
+            assert_eq!(found.as_deref(), Some(art));
+        }
+        assert_eq!(db.image_url("0").unwrap(), None);
     }
 
     #[test]

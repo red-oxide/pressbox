@@ -47,6 +47,10 @@ pairing = true
 # Where backups go. By default backups/ next to the database.
 #: backup_dir = "/var/lib/pressbox/backups"
 
+# Where resized artwork is kept. By default systemd's cache directory, or else
+# cache/ next to the database. It can be deleted at any time.
+#: cache_dir = "/var/cache/pressbox"
+
 # Have pressboxd back up its database: "hourly", "daily" or "weekly". Without
 # this section it only does when you run `pressboxctl backup`.
 [backup]

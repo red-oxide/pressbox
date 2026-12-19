@@ -20,6 +20,7 @@ mod db;
 mod discover;
 mod events;
 mod fetch;
+mod images;
 mod media;
 mod openapi;
 mod pairing;
@@ -41,6 +42,10 @@ struct Args {
     #[arg(long)]
     check: bool,
 }
+
+/// How long a chapters, transcript or artwork file that couldn't be fetched or
+/// read is not tried again, however often it is asked for.
+const MEDIA_FILE_RETRY: i64 = 15 * 60;
 
 /// Read-only connections in the pool; reads are short, so a few suffice.
 const READERS: usize = 4;
@@ -75,11 +80,15 @@ pub struct AppState {
     backup_dir: PathBuf,
     /// Trust `X-Forwarded-For` from a reverse proxy for client addresses.
     behind_proxy: bool,
-    /// Chapters and transcript URLs that couldn't be fetched or read, and
+    /// Where artwork is kept; see [`images`].
+    cache_dir: PathBuf,
+    /// Limits how many images are resized at once.
+    artwork_slots: Semaphore,
+    /// Chapters, transcript and artwork URLs that couldn't be fetched or read, and
     /// when, so asking again doesn't fetch them again straight away.
     media_failures: Mutex<HashMap<String, i64>>,
-    /// A lock for each chapters or transcript URL being fetched, so requests
-    /// for the same file share one fetch. Gone once nobody holds it.
+    /// A lock for each chapters, transcript or artwork URL being fetched, so
+    /// requests for the same file share one fetch. Gone once nobody holds it.
     media_fetches: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Tells clients connected to `GET /api/v1/events` about changes.
     events: events::Events,
@@ -106,6 +115,8 @@ impl AppState {
             article_slots: Semaphore::const_new(fetch::ARTICLE_TASKS),
             backup_dir: PathBuf::from("backups"),
             behind_proxy: false,
+            cache_dir: PathBuf::from("cache"),
+            artwork_slots: Semaphore::const_new(2),
             media_failures: Mutex::default(),
             media_fetches: Mutex::default(),
             events: events::Events::default(),
@@ -122,8 +133,30 @@ impl AppState {
         self.refresh.notify_one();
     }
 
-    /// The lock to hold while fetching the chapters or transcript file at
-    /// `url`.
+    /// Whether the file at `url` couldn't be had a moment ago. It then isn't
+    /// tried again for a while, so asking over and over can't have pressboxd
+    /// hammer a server a feed points at.
+    pub fn failed_lately(&self, url: &str) -> bool {
+        self.lately_failed().contains_key(url)
+    }
+
+    /// Remembers that the file at `url` couldn't be had.
+    pub fn record_failure(&self, url: String) {
+        self.lately_failed().insert(url, fetch::now());
+    }
+
+    fn lately_failed(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        let mut failures = self
+            .media_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = fetch::now();
+        failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
+        failures
+    }
+
+    /// The lock to hold while fetching the chapters, transcript or artwork
+    /// file at `url`.
     pub fn media_fetch(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut fetches = self
             .media_fetches
@@ -283,6 +316,7 @@ impl Server {
         let mut state = AppState::new(db, config.token()?, config.max_items_per_feed)?
             .with_readers(&config.database, READERS)?;
         state.backup_dir = config.backup_dir();
+        state.cache_dir = config.cache_dir();
         state.behind_proxy = config.behind_proxy;
         state.token_user.clone_from(&config.token_user);
         state.pairing = config.pairing;
@@ -338,6 +372,7 @@ impl Server {
         let backups = self
             .backup
             .map(|config| tokio::spawn(admin::scheduled_backups(state.clone(), config)));
+        let tidying = tokio::spawn(images::tidy(state.cache_dir.clone()));
         let control = axum::serve(self.control, admin::router(state.clone()));
         let control = tokio::spawn(control.into_future());
 
@@ -355,6 +390,7 @@ impl Server {
         if let Some(backups) = backups {
             backups.abort();
         }
+        tidying.abort();
         control.abort();
         let _ = std::fs::remove_file(&self.control_path);
         Ok(served?)

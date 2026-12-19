@@ -68,6 +68,11 @@ own releases.
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
 
+- `GET /api/v1/images/{id}` has feed and episode artwork scaled down to 200 or 600
+  pixels, fetched once and kept in the cache directory, so clients don't download
+  full-size artwork from every podcast's host. A feed's and an episode's
+  `image_id` are its ids.
+
 - Apps can ask for feeds, with `/api/v1/feed-requests`. `pressboxctl requests`
   prints them as configuration to paste, and a request goes away once its feed is
   added.

@@ -127,6 +127,7 @@
             [ ];
           assert expect "firewall" nixos.config.networking.firewall.allowedTCPPorts [ 8470 ];
           assert expect "RuntimeDirectory" service.serviceConfig.RuntimeDirectory "pressbox";
+          assert expect "CacheDirectory" service.serviceConfig.CacheDirectory "pressbox";
           assert expect "pressboxctl on PATH"
             (builtins.elem config.packages.pressboxd nixos.config.environment.systemPackages)
             true;

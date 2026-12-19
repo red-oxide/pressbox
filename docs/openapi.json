@@ -468,6 +468,102 @@
         ]
       }
     },
+    "/api/v1/images/{id}": {
+      "get": {
+        "tags": [
+          "feeds"
+        ],
+        "summary": "Artwork, by the `image_id` of a feed or of an item's `media`, as a JPEG, or\nas a PNG if it is transparent. Fetched once and kept for a month.",
+        "operationId": "getImage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "An `image_id`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "The size wanted, in pixels: 200 or 600 (the default) on the longest\nside. Other values get the next size up. Smaller images aren't enlarged.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The image",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The client's copy (`If-None-Match`) is current"
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such artwork",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "It couldn't be fetched, or read as an image",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
     "/api/v1/items": {
       "get": {
         "tags": [
@@ -1910,6 +2006,13 @@
             ],
             "description": "The feed's artwork (`itunes:image`, the RSS `<image>`, Atom's logo)."
           },
+          "image_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of `image` for `GET /api/v1/images/{id}`, which has it resized."
+          },
           "last_error": {
             "type": [
               "string",
@@ -2331,6 +2434,13 @@
               "null"
             ],
             "description": "The episode's artwork, if it has its own."
+          },
+          "image_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of `image` for `GET /api/v1/images/{id}`, which has it resized."
           },
           "season": {
             "type": [

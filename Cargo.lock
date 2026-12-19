@@ -4767,6 +4767,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "http-body-util",
+ "image",
  "jiff",
  "nix 0.31.3",
  "pressbox-api",

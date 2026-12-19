@@ -48,6 +48,9 @@ pub struct Feed {
     /// The feed's artwork (`itunes:image`, the RSS `<image>`, Atom's logo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The id of `image` for `GET /api/v1/images/{id}`, which has it resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     /// `podcast:medium`: `podcast`, `music`, `video`, `audiobook`, ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<String>,
@@ -102,6 +105,9 @@ pub struct Media {
     /// The episode's artwork, if it has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The id of `image` for `GET /api/v1/images/{id}`, which has it resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

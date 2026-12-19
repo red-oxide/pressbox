@@ -367,6 +367,9 @@ in
         # Holds control.sock for pressboxctl; only root and the service get in.
         RuntimeDirectory = "pressbox";
         RuntimeDirectoryMode = "0700";
+        # Resized artwork, which pressboxd finds in $CACHE_DIRECTORY.
+        CacheDirectory = "pressbox";
+        CacheDirectoryMode = "0700";
         UMask = "0077";
 
         CapabilityBoundingSet = "";

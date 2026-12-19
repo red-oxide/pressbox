@@ -57,6 +57,11 @@ pub struct Config {
     /// database.
     #[serde(default)]
     pub backup_dir: Option<PathBuf>,
+    /// Where artwork is kept, resized. Nothing there is needed: deleted files
+    /// are fetched again. Defaults to `$CACHE_DIRECTORY` under systemd, and
+    /// otherwise to `cache/` next to the database.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
     /// Have pressboxd back itself up. The NixOS module leaves this out and
     /// runs `pressboxctl backup` from a systemd timer.
     #[serde(default)]
@@ -263,6 +268,13 @@ impl Config {
         })
     }
 
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("CACHE_DIRECTORY")
+                .map_or_else(|| self.database_dir().join("cache"), PathBuf::from)
+        })
+    }
+
     pub fn backup_dir(&self) -> PathBuf {
         self.backup_dir
             .clone()
@@ -386,6 +398,7 @@ mod tests {
             .collect();
         let config = Config::parse(&all).unwrap();
         assert!(config.token_file.is_some() && config.control_socket.is_some());
+        assert_eq!(config.cache_dir(), PathBuf::from("/var/cache/pressbox"));
         assert_eq!(config.token_user.as_deref(), Some("anna"));
         assert!(config.users["chris"].admin);
     }

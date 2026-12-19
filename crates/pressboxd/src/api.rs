@@ -25,7 +25,10 @@ use std::{
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, Path, Query, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+    },
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
@@ -46,7 +49,7 @@ use crate::{
     AppState,
     db::{AuthUser, BadCursor, MAX_QUEUE, Requested},
     fetch::{self, now},
-    media,
+    images, media,
     pairing::{PollState, StartError, hash_token},
 };
 
@@ -68,6 +71,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(set_position))
         .routes(routes!(chapters))
         .routes(routes!(transcript))
+        .routes(routes!(image))
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
         .routes(routes!(feed_requests, request_feed))
@@ -637,6 +641,71 @@ async fn set_position(
     )
 }
 
+/// Query parameters for `GET /api/v1/images/{id}`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ImageQuery {
+    /// The size wanted, in pixels: 200 or 600 (the default) on the longest
+    /// side. Other values get the next size up. Smaller images aren't enlarged.
+    size: Option<u32>,
+}
+
+/// Artwork, by the `image_id` of a feed or of an item's `media`, as a JPEG, or
+/// as a PNG if it is transparent. Fetched once and kept for a month.
+#[utoipa::path(
+    get, path = "/images/{id}", operation_id = "getImage", tag = tag::FEEDS,
+    params(("id" = String, Path, description = "An `image_id`"), ImageQuery),
+    responses(
+        (status = 200, description = "The image", content(
+            (Vec<u8> = "image/jpeg"),
+            (Vec<u8> = "image/png"),
+        )),
+        (status = 304, description = "The client's copy (`If-None-Match`) is current"),
+        (status = 404, description = "No such artwork", body = ErrorResponse),
+        (status = 502, description = "It couldn't be fetched, or read as an image", body = ErrorResponse),
+    ),
+)]
+async fn image(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ImageQuery>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Response> {
+    let key = id.clone();
+    let url = state
+        .read(move |db| db.image_url(&key))
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let [small, large] = images::SIZES;
+    let size = if query.size.is_some_and(|s| s <= small) {
+        small
+    } else {
+        large
+    };
+    let artwork = images::artwork(&state, &id, url, size)
+        .await?
+        .ok_or(ApiError::BadGateway("could not fetch the artwork"))?;
+    let etag = format!("\"{}\"", &images::digest(&artwork.body)[..32]);
+    let current = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|e| e.trim().trim_start_matches("W/") == etag)
+        });
+    let headers = [
+        (CONTENT_TYPE, artwork.mime.to_owned()),
+        (ETAG, etag),
+        // Only for who asked: other users may not be allowed to know of it.
+        (CACHE_CONTROL, "private, max-age=604800".to_owned()),
+    ];
+    Ok(if current {
+        (StatusCode::NOT_MODIFIED, headers).into_response()
+    } else {
+        (headers, artwork.body).into_response()
+    })
+}
+
 /// The user's Up Next queue.
 #[utoipa::path(
     get, path = "/queue", operation_id = "getQueue", tag = tag::PODCASTS,
@@ -681,9 +750,6 @@ const MEDIA_FILE_FRESH: i64 = 7 * 86_400;
 const MEDIA_FILE_KEPT: i64 = 30 * 86_400;
 /// The largest chapters or transcript file fetched.
 const MAX_MEDIA_FILE: usize = 5 * 1024 * 1024;
-/// How long a chapters or transcript file that couldn't be fetched or read
-/// is not tried again, however often it is asked for.
-const MEDIA_FILE_RETRY: i64 = 15 * 60;
 
 /// The episode's chapters, read from its chapters file. Files are fetched
 /// once and kept for a week.
@@ -741,29 +807,14 @@ async fn transcript(
     .await
 }
 
-/// The chapters and transcript URLs that failed a moment ago, and when.
-fn media_failures(
-    state: &AppState,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, i64>> {
-    let mut failures = state
-        .media_failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = now();
-    failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
-    failures
-}
-
 /// What an earlier request for the file at `url` came to: its JSON if it is
-/// fresh, or an error if it just failed. A failed file fails again for a while
-/// without being fetched, so asking over and over can't have pressboxd hammer
-/// a server a feed points at.
+/// fresh, or an error if it just failed.
 async fn kept_media_file(state: &Arc<AppState>, url: &str) -> ApiResult<Option<String>> {
     let key = url.to_owned();
     let kept = state
         .read(move |db| db.media_file(&key, now() - MEDIA_FILE_FRESH))
         .await?;
-    if kept.is_none() && media_failures(state).contains_key(url) {
+    if kept.is_none() && state.failed_lately(url) {
         return Err(ApiError::BadGateway("could not fetch the file"));
     }
     Ok(kept)
@@ -794,7 +845,7 @@ async fn media_file<T: serde::Serialize>(
         return Ok(json_response(json));
     }
     let failed = |error| {
-        media_failures(state).insert(url.clone(), now());
+        state.record_failure(url.clone());
         ApiError::BadGateway(error)
     };
     let body = match fetch::download(&state.links, &url, MAX_MEDIA_FILE).await {
@@ -1893,6 +1944,103 @@ mod tests {
         assert_eq!(address(&"a".repeat(3000)), None);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_artwork_resized() {
+        let mut art = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(900, 900)
+            .write_to(&mut art, image::ImageFormat::Png)
+            .unwrap();
+        let art = art.into_inner();
+        let app = Router::new().route("/art.png", get(move || async move { art }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (s, _, anna) = household().await;
+        let mut s = Arc::into_inner(s).unwrap();
+        s.links =
+            fetch::Links::unrestricted(reqwest::Client::builder().no_proxy().build().unwrap());
+        s.cache_dir = std::env::temp_dir().join(format!("pressboxd-art-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&s.cache_dir);
+        let s = Arc::new(s);
+        let image = |path: &str| Some(format!("http://{addr}/{path}"));
+        // The feed's, and an episode's that isn't there.
+        s.write({
+            let (feed, episode) = (image("art.png"), image("gone.png"));
+            move |db| {
+                let shared = "https://shared.example/";
+                db.record_fetch(
+                    shared,
+                    1,
+                    &crate::db::FetchResult {
+                        image: feed,
+                        ..Default::default()
+                    },
+                )?;
+                let media = Some(pressbox_api::Media {
+                    image: episode,
+                    ..Default::default()
+                });
+                let item = NewItem {
+                    guid: "e".into(),
+                    title: "e".into(),
+                    url: None,
+                    author: None,
+                    summary: None,
+                    content: None,
+                    published: Some(9),
+                    media,
+                };
+                db.upsert_items(shared, 1, &[item])
+            }
+        })
+        .await
+        .unwrap();
+
+        let (_, body) = call(&s, "GET", "/api/v1/feeds", None, Some(&anna)).await;
+        let feeds: Vec<Feed> = serde_json::from_str(&body).unwrap();
+        let feed = feeds[0].image_id.clone().unwrap();
+        let (_, body) = call(&s, "GET", "/api/v1/items", None, Some(&anna)).await;
+        let items: ItemPage = serde_json::from_str(&body).unwrap();
+        let episode = items.items[0].media.as_ref().unwrap().image_id.clone();
+
+        let get = async |uri: String, etag: Option<String>| {
+            let mut req = Request::get(format!("/api/v1/images/{uri}"))
+                .header(AUTHORIZATION, format!("Bearer {anna}"));
+            if let Some(etag) = etag {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            let resp = router(s.clone())
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (parts, body) = resp.into_parts();
+            (parts, body.collect().await.unwrap().to_bytes())
+        };
+        for (query, side) in [
+            ("", 600),
+            ("?size=200", 200),
+            ("?size=64", 200),
+            ("?size=9000", 600),
+        ] {
+            let (parts, body) = get(format!("{feed}{query}"), None).await;
+            assert_eq!(parts.status, StatusCode::OK);
+            assert_eq!(parts.headers[CONTENT_TYPE], "image/jpeg");
+            assert_eq!(image::load_from_memory(&body).unwrap().width(), side);
+            // Asking again with what it got: nothing to send.
+            let etag = parts.headers[ETAG].to_str().unwrap().to_owned();
+            let (parts, body) = get(format!("{feed}{query}"), Some(etag)).await;
+            assert_eq!(parts.status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+        }
+        let (parts, _) = get(episode.unwrap(), None).await;
+        assert_eq!(parts.status, StatusCode::BAD_GATEWAY);
+        for unknown in ["0123", "..%2F..%2Fetc%2Fpasswd"] {
+            let (parts, _) = get(unknown.into(), None).await;
+            assert_eq!(parts.status, StatusCode::NOT_FOUND);
+        }
+        std::fs::remove_dir_all(&s.cache_dir).unwrap();
+    }
+
     #[tokio::test]
     async fn only_admins_list_pairings() {
         let (s, chris, anna) = household().await;
@@ -2258,7 +2406,7 @@ mod tests {
 
         // Once the failure is old enough, it is tried again.
         for at in s.media_failures.lock().unwrap().values_mut() {
-            *at -= MEDIA_FILE_RETRY;
+            *at -= crate::MEDIA_FILE_RETRY;
         }
         call(&s, "GET", "/api/v1/items/3/chapters", None, T).await;
         assert_eq!(hits.load(Ordering::SeqCst), 2);

@@ -53,6 +53,7 @@ url = "https://example.com/recipes.xml"
 | `token_user` | unset: the first admin | `tokenUser` |
 | `control_socket` | `control.sock` in systemd's runtime directory, else `pressbox.sock` beside the database | |
 | `backup_dir` | `backups/` beside the database | |
+| `cache_dir` | systemd's cache directory, else `cache/` beside the database | |
 | `backup.schedule` | `daily` (or `hourly`, `weekly`) | `backup.schedule` |
 | `backup.keep` | `14` | `backup.keep` |
 | `feeds.<id>` | `url`, and optional `title`, `tags`, `refresh_interval`, `full_text` | `feeds` |

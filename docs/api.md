@@ -36,6 +36,7 @@ seconds.
 | PUT | `/api/v1/items/{id}/position` | `{"position": seconds}`, optional `at` | 204 |
 | GET | `/api/v1/items/{id}/chapters` | | `{chapters: [Chapter]}`; 404 if none; 502 if unreachable or unreadable |
 | GET | `/api/v1/items/{id}/transcript` | | `{segments: [Segment]}`; 404 if none; 502 if unreachable or unreadable |
+| GET | `/api/v1/images/{id}` | `size`: 200 or 600 | the artwork, a JPEG or PNG; 404 if unknown; 502 if unreachable or unreadable |
 | GET | `/api/v1/queue` | | `{items}` |
 | PUT | `/api/v1/queue` | `{"ids": [id]}`, optional `at` | `{items}`; 400 over 500 |
 | POST | `/api/v1/feeds/{id}/read-all` | | `{"updated": n}` |
@@ -151,6 +152,18 @@ addresses are looked at, unless `fetchPrivateAddresses` is on.
 A request goes away by itself once the user follows one of its feeds. Until then
 they can take it back with `DELETE`, and an admin can turn it down the same way.
 Each user can have 20 waiting (429 after that).
+
+### Artwork
+
+A feed's `image` and an episode's `media.image` are where their podcast hosts
+them, often several megabytes each. Beside each is an `image_id`, for
+`GET /api/v1/images/{id}`, which answers with the same artwork scaled down to at
+most 600 pixels, or 200 with `size=200`. The server fetches it once and keeps it
+for a month, so clients neither download the originals nor contact their hosts.
+It needs the token like any other route, and has an `ETag`.
+
+It reads GIF, JPEG, PNG and WebP. For anything else, or when the host can't be
+reached, it is a 502, and a client can fall back to the original URL.
 
 ### Podcasts
 

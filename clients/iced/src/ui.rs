@@ -730,6 +730,7 @@ mod tests {
             moved_to: None,
             archived: false,
             image: None,
+            image_id: None,
             medium: None,
             episodes: 0,
             unread_episodes: 0,
