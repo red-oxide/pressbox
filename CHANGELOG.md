@@ -20,13 +20,6 @@ own releases.
 
 ## [Unreleased]
 
-### Security
-
-- serde_json 1.0.157, for RUSTSEC-2026-0649 (deserializing a `RawValue` from
-  a map skipped JSON validation).
-- serde 1.0.230 and owned_ttf_parser 0.25.3 (with ab_glyph 0.2.33, which
-  builds against it), replacing yanked releases.
-
 ### Docs
 
 - How to restore a backup, in `docs/server.md`: stopping the service, swapping
@@ -79,8 +72,8 @@ own releases.
 
 - A website at [pressbox.red-oxide.org](https://pressbox.red-oxide.org), built
   from `site/` with Zola and the rivet theme: a guide from installing the server
-  to setting up each client, with screenshots to come, and reference pages
-  rendered from `docs/`. `just site-serve` previews it.
+  to setting up each client, and reference pages rendered from `docs/`.
+  `just site-serve` previews it.
 
 - Screenshots of the desktop and terminal clients on the website, in Birdland
   and Birdland Light to follow the reader's color scheme.
@@ -135,6 +128,12 @@ own releases.
 - The control socket is bound in a private staging directory and moved into
   place, so it never exists at its path with permissions looser than `0600`,
   whatever the umask.
+
+- serde_json 1.0.157, for RUSTSEC-2026-0649 (deserializing a `RawValue` from
+  a map skipped JSON validation).
+
+- serde 1.0.230 and owned_ttf_parser 0.25.3 (with ab_glyph 0.2.33, which
+  builds against it), replacing yanked releases.
 
 - CI pins its GitHub Actions to commits, and Dependabot keeps the pins current.
 
