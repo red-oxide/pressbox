@@ -19,28 +19,37 @@
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     Extension, Json, Router,
     extract::{ConnectInfo, Path, Query, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH},
+    },
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
 };
+use futures::StreamExt;
 use pressbox_api::{
-    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed, Flag,
-    Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
-    PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, ChangeEvent, Changes, ChangesQuery, Chapters, Device, ErrorResponse,
+    Feed, FeedRequest, Flag, Item, ItemPage, ItemQuery, MarkRead, Me, NewFeedRequest, PairApproved,
+    PairPending, PairRequest, PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript,
+    Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     AppState,
-    db::{AuthUser, BadCursor, MAX_QUEUE},
+    db::{AuthUser, BadCursor, MAX_QUEUE, Requested},
     fetch::{self, now},
-    media,
+    images, media,
     pairing::{PollState, StartError, hash_token},
 };
 
@@ -54,6 +63,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(read_all))
         .routes(routes!(items))
         .routes(routes!(changes))
+        .routes(routes!(events))
         .routes(routes!(mark_read))
         .routes(routes!(item))
         .routes(routes!(set_read))
@@ -61,8 +71,11 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(set_position))
         .routes(routes!(chapters))
         .routes(routes!(transcript))
+        .routes(routes!(image))
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
+        .routes(routes!(feed_requests, request_feed))
+        .routes(routes!(withdraw_request))
         .routes(routes!(me, unpair))
         .routes(routes!(devices))
         .routes(routes!(revoke_device))
@@ -93,6 +106,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api/v1", public_routes().merge(authenticated))
         .split_for_parts();
     router
+        .merge(crate::websub::router())
         // Item HTML and long lists compress several times over; clients
         // that don't ask for it get plain responses.
         .layer(CompressionLayer::new())
@@ -151,7 +165,9 @@ pub enum ApiError {
     BadRequest(&'static str),
     /// A file the request needed from elsewhere couldn't be had.
     BadGateway(&'static str),
-    TooManyRequests,
+    TooManyRequests(&'static str),
+    /// What was asked for is so already.
+    Conflict(&'static str),
     Internal(anyhow::Error),
 }
 
@@ -169,7 +185,8 @@ impl IntoResponse for ApiError {
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             Self::BadGateway(m) => (StatusCode::BAD_GATEWAY, m),
-            Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too many pending pairings"),
+            Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m),
+            Self::Conflict(m) => (StatusCode::CONFLICT, m),
             Self::Internal(e) => {
                 tracing::error!("{e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -328,6 +345,110 @@ async fn feeds(
     Ok(Json(state.read(move |db| db.feeds(user.id)).await?))
 }
 
+/// Feeds the user asked for and doesn't follow yet. Admins see everyone's.
+#[utoipa::path(
+    get, path = "/feed-requests", operation_id = "listFeedRequests", tag = tag::FEEDS,
+    responses((status = 200, body = Vec<FeedRequest>)),
+)]
+async fn feed_requests(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+) -> ApiResult<Json<Vec<FeedRequest>>> {
+    let whose = (!user.admin).then_some(user.id);
+    Ok(Json(state.read(move |db| db.feed_requests(whose)).await?))
+}
+
+/// Asks whoever keeps the configuration to add a feed, by its address or that
+/// of a site that has one. Takes as long as looking for it does. Asking for the
+/// same address again looks again, and keeps the one request.
+#[utoipa::path(
+    post, path = "/feed-requests", operation_id = "requestFeed", tag = tag::FEEDS,
+    request_body = NewFeedRequest,
+    responses(
+        (status = 201, body = FeedRequest),
+        (status = 400, description = "Not a web address, or no feed was found there", body = ErrorResponse),
+        (status = 409, description = "The user follows that feed already", body = ErrorResponse),
+        (status = 429, description = "Too many requests are waiting", body = ErrorResponse),
+        (status = 502, description = "The address couldn't be fetched", body = ErrorResponse),
+    ),
+)]
+async fn request_feed(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Json(req): Json<NewFeedRequest>,
+) -> ApiResult<(StatusCode, Json<FeedRequest>)> {
+    let url = web_address(&req.url).ok_or(ApiError::BadRequest("that is not a web address"))?;
+    let looked = async {
+        let _slot = state.request_slots.acquire().await;
+        fetch::find_feeds(&state.links, url.clone()).await
+    };
+    let feeds = tokio::time::timeout(FIND_FEEDS, looked)
+        .await
+        .unwrap_or_else(|_| Err("took too long".to_owned()))
+        .map_err(|e| {
+            tracing::info!(url, "looking for a requested feed: {e}");
+            ApiError::BadGateway("could not fetch that address")
+        })?;
+    if feeds.is_empty() {
+        return Err(ApiError::BadRequest("no feed was found at that address"));
+    }
+    let name = user.name;
+    let requested = state
+        .write(move |db| db.add_feed_request(user.id, &url, &feeds, now()))
+        .await?;
+    match requested {
+        Requested::Added(request) => {
+            tracing::info!("{name} asked for the feed at {}", request.url);
+            Ok((StatusCode::CREATED, Json(request)))
+        }
+        Requested::Followed => Err(ApiError::Conflict("you already follow that feed")),
+        Requested::TooMany => Err(ApiError::TooManyRequests(
+            "you have asked for too many feeds; wait for some to be added",
+        )),
+    }
+}
+
+/// The longest to look for a requested feed. Apps give up after a minute.
+const FIND_FEEDS: Duration = Duration::from_secs(45);
+
+/// An address as people type it, `example.org` included, as a URL.
+fn web_address(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.len() > 2000 {
+        return None;
+    }
+    let url = if typed.contains("://") {
+        url::Url::parse(typed)
+    } else {
+        url::Url::parse(&format!("https://{typed}"))
+    };
+    url.ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .map(String::from)
+}
+
+/// Takes back a feed request, or, for admins, turns anyone's down.
+#[utoipa::path(
+    delete, path = "/feed-requests/{id}", operation_id = "withdrawFeedRequest", tag = tag::FEEDS,
+    params(("id" = i64, Path, description = "The request's `id`")),
+    responses(
+        (status = 204, description = "Done"),
+        (status = 404, description = "No such request, or not this user's", body = ErrorResponse),
+    ),
+)]
+async fn withdraw_request(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let whose = (!user.admin).then_some(user.id);
+    found(
+        state
+            .write(move |db| db.remove_feed_request(id, whose))
+            .await?,
+    )
+}
+
 /// A page of items, newest first. To get the next page, pass the previous
 /// page's `next_cursor` as `cursor` with the same filters.
 #[utoipa::path(
@@ -388,6 +509,37 @@ async fn item(
         .await?
         .map(Json)
         .ok_or(ApiError::NotFound)
+}
+
+/// Says when something changes for the user, as server-sent events. The first
+/// `change` event comes right away. The connection stays open until the client
+/// closes it, the device is signed out or the server stops; clients then
+/// connect again.
+#[utoipa::path(
+    get, path = "/events", operation_id = "streamEvents", tag = tag::ITEMS,
+    responses(
+        (status = 200, description = "`change` events, each with a `ChangeEvent` as its data",
+         body = ChangeEvent, content_type = "text/event-stream"),
+    ),
+)]
+async fn events(State(state): State<Arc<AppState>>, Extension(user): User) -> Response {
+    let events = crate::events::stream(state, user).map(|event| match event {
+        Ok(event) => Event::default()
+            .event("change")
+            .json_data(event)
+            .map_err(anyhow::Error::from),
+        Err(e) => {
+            tracing::error!("reading changes for an event: {e:#}");
+            Err(e)
+        }
+    });
+    (
+        // Keeps nginx from holding events back until it has a bufferful.
+        [("x-accel-buffering", "no")],
+        // Comments, so proxies don't take the connection for a dead one.
+        Sse::new(events).keep_alive(KeepAlive::new().interval(Duration::from_secs(25))),
+    )
+        .into_response()
 }
 
 /// When a change a client sends was made: now, unless it says earlier. A
@@ -490,6 +642,71 @@ async fn set_position(
     )
 }
 
+/// Query parameters for `GET /api/v1/images/{id}`.
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct ImageQuery {
+    /// The size wanted, in pixels: 200 or 600 (the default) on the longest
+    /// side. Other values get the next size up. Smaller images aren't enlarged.
+    size: Option<u32>,
+}
+
+/// Artwork, by the `image_id` of a feed or of an item's `media`, as a JPEG, or
+/// as a PNG if it is transparent. Fetched once and kept for a month.
+#[utoipa::path(
+    get, path = "/images/{id}", operation_id = "getImage", tag = tag::FEEDS,
+    params(("id" = String, Path, description = "An `image_id`"), ImageQuery),
+    responses(
+        (status = 200, description = "The image", content(
+            (Vec<u8> = "image/jpeg"),
+            (Vec<u8> = "image/png"),
+        )),
+        (status = 304, description = "The client's copy (`If-None-Match`) is current"),
+        (status = 404, description = "No such artwork", body = ErrorResponse),
+        (status = 502, description = "It couldn't be fetched, or read as an image", body = ErrorResponse),
+    ),
+)]
+async fn image(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ImageQuery>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<Response> {
+    let key = id.clone();
+    let url = state
+        .read(move |db| db.image_url(&key))
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let [small, large] = images::SIZES;
+    let size = if query.size.is_some_and(|s| s <= small) {
+        small
+    } else {
+        large
+    };
+    let artwork = images::artwork(&state, &id, url, size)
+        .await?
+        .ok_or(ApiError::BadGateway("could not fetch the artwork"))?;
+    let etag = format!("\"{}\"", &images::digest(&artwork.body)[..32]);
+    let current = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|e| e.trim().trim_start_matches("W/") == etag)
+        });
+    let headers = [
+        (CONTENT_TYPE, artwork.mime.to_owned()),
+        (ETAG, etag),
+        // Only for who asked: other users may not be allowed to know of it.
+        (CACHE_CONTROL, "private, max-age=604800".to_owned()),
+    ];
+    Ok(if current {
+        (StatusCode::NOT_MODIFIED, headers).into_response()
+    } else {
+        (headers, artwork.body).into_response()
+    })
+}
+
 /// The user's Up Next queue.
 #[utoipa::path(
     get, path = "/queue", operation_id = "getQueue", tag = tag::PODCASTS,
@@ -534,9 +751,6 @@ const MEDIA_FILE_FRESH: i64 = 7 * 86_400;
 const MEDIA_FILE_KEPT: i64 = 30 * 86_400;
 /// The largest chapters or transcript file fetched.
 const MAX_MEDIA_FILE: usize = 5 * 1024 * 1024;
-/// How long a chapters or transcript file that couldn't be fetched or read
-/// is not tried again, however often it is asked for.
-const MEDIA_FILE_RETRY: i64 = 15 * 60;
 
 /// The episode's chapters, read from its chapters file. Files are fetched
 /// once and kept for a week.
@@ -594,29 +808,14 @@ async fn transcript(
     .await
 }
 
-/// The chapters and transcript URLs that failed a moment ago, and when.
-fn media_failures(
-    state: &AppState,
-) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, i64>> {
-    let mut failures = state
-        .media_failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = now();
-    failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
-    failures
-}
-
 /// What an earlier request for the file at `url` came to: its JSON if it is
-/// fresh, or an error if it just failed. A failed file fails again for a while
-/// without being fetched, so asking over and over can't have pressboxd hammer
-/// a server a feed points at.
+/// fresh, or an error if it just failed.
 async fn kept_media_file(state: &Arc<AppState>, url: &str) -> ApiResult<Option<String>> {
     let key = url.to_owned();
     let kept = state
         .read(move |db| db.media_file(&key, now() - MEDIA_FILE_FRESH))
         .await?;
-    if kept.is_none() && media_failures(state).contains_key(url) {
+    if kept.is_none() && state.failed_lately(url) {
         return Err(ApiError::BadGateway("could not fetch the file"));
     }
     Ok(kept)
@@ -647,7 +846,7 @@ async fn media_file<T: serde::Serialize>(
         return Ok(json_response(json));
     }
     let failed = |error| {
-        media_failures(state).insert(url.clone(), now());
+        state.record_failure(url.clone());
         ApiError::BadGateway(error)
     };
     let body = match fetch::download(&state.links, &url, MAX_MEDIA_FILE).await {
@@ -817,7 +1016,9 @@ async fn pair_start(
         Err(StartError::InvalidName) => Err(ApiError::BadRequest(
             "name must be 1-40 letters, digits, '-', '_' or '.'",
         )),
-        Err(StartError::TooMany | StartError::TooManyFromClient) => Err(ApiError::TooManyRequests),
+        Err(StartError::TooMany | StartError::TooManyFromClient) => {
+            Err(ApiError::TooManyRequests("too many pending pairings"))
+        }
     }
 }
 
@@ -1641,6 +1842,207 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feeds_are_asked_for() {
+        let site = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    r#"<link rel="alternate" type="application/rss+xml" href="/rss">"#
+                }),
+            )
+            .route(
+                "/rss",
+                get(|| async { "<rss version=\"2.0\"><channel><title>S</title></channel></rss>" }),
+            )
+            .route("/empty/page", get(|| async { "nothing here" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let (s, chris, anna) = household().await;
+        let mut s = Arc::into_inner(s).unwrap();
+        let ask = async |s: &Arc<AppState>, url: &str, token: &String| {
+            let body = serde_json::json!({ "url": url }).to_string();
+            call(s, "POST", "/api/v1/feed-requests", Some(&body), Some(token)).await
+        };
+
+        // A user can't have the server look around its own network.
+        let private = Arc::new(s);
+        let (status, _) = ask(&private, &format!("http://{addr}/"), &anna).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        s = Arc::into_inner(private).unwrap();
+        s.links =
+            fetch::Links::unrestricted(reqwest::Client::builder().no_proxy().build().unwrap());
+        let s = Arc::new(s);
+
+        let (status, body) = ask(&s, &format!(" http://{addr} "), &anna).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let request: FeedRequest = serde_json::from_str(&body).unwrap();
+        assert_eq!(request.user, "anna");
+        assert_eq!(request.url, format!("http://{addr}/"));
+        assert_eq!(request.feeds.len(), 1);
+        assert_eq!(request.feeds[0].url, format!("http://{addr}/rss"));
+        // Asked again: the same one.
+        let (_, again) = ask(&s, &format!("http://{addr}/"), &anna).await;
+        assert_eq!(again, body);
+
+        for (url, expected) in [
+            ("", StatusCode::BAD_REQUEST),
+            ("ftp://example.org/", StatusCode::BAD_REQUEST),
+            (&format!("http://{addr}/empty/page"), StatusCode::CREATED),
+            (&format!("http://{addr}/missing"), StatusCode::BAD_GATEWAY),
+        ] {
+            // The empty page has no links, but its site has one at `/rss`.
+            assert_eq!(ask(&s, url, &chris).await.0, expected, "{url}");
+        }
+
+        let list = async |token: &String| {
+            let (_, body) = call(&s, "GET", "/api/v1/feed-requests", None, Some(token)).await;
+            let requests: Vec<FeedRequest> = serde_json::from_str(&body).unwrap();
+            requests.into_iter().map(|r| r.user).collect::<Vec<_>>()
+        };
+        assert_eq!(list(&anna).await, ["anna"]);
+        assert_eq!(list(&chris).await, ["anna", "chris"], "an admin: all");
+
+        let delete = async |id: i64, token: &String| {
+            let uri = format!("/api/v1/feed-requests/{id}");
+            call(&s, "DELETE", &uri, None, Some(token)).await.0
+        };
+        assert_eq!(delete(request.id + 1, &anna).await, StatusCode::NOT_FOUND);
+        assert_eq!(delete(request.id, &chris).await, StatusCode::NO_CONTENT);
+        assert_eq!(list(&chris).await, ["chris"]);
+
+        // One she follows, and one too many.
+        s.db().break_with(&format!(
+            "INSERT INTO sources (url) VALUES ('http://{addr}/rss');
+             INSERT INTO subscriptions (user_id, feed_id, source)
+             SELECT id, 's', 'http://{addr}/rss' FROM users WHERE name = 'anna';"
+        ));
+        let (status, _) = ask(&s, &format!("http://{addr}/rss"), &anna).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        s.db().break_with(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+             INSERT INTO feed_requests (user_id, url, feeds, requested)
+             SELECT u.id, i, '[]', 0 FROM n, users u WHERE u.name = 'chris';",
+        );
+        let (status, _) = ask(&s, &format!("http://{addr}/rss"), &chris).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn reads_addresses_as_typed() {
+        let address = |typed: &str| web_address(typed);
+        assert_eq!(
+            address("example.org").as_deref(),
+            Some("https://example.org/")
+        );
+        assert_eq!(
+            address(" HTTP://Example.org/a b ").as_deref(),
+            Some("http://example.org/a%20b")
+        );
+        for bad in ["", "file:///etc/passwd", "https://", "javascript:alert(1)"] {
+            assert_eq!(address(bad), None, "{bad}");
+        }
+        assert_eq!(address(&"a".repeat(3000)), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_artwork_resized() {
+        let mut art = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(900, 900)
+            .write_to(&mut art, image::ImageFormat::Png)
+            .unwrap();
+        let art = art.into_inner();
+        let app = Router::new().route("/art.png", get(move || async move { art }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (s, _, anna) = household().await;
+        let mut s = Arc::into_inner(s).unwrap();
+        s.links =
+            fetch::Links::unrestricted(reqwest::Client::builder().no_proxy().build().unwrap());
+        s.cache_dir = std::env::temp_dir().join(format!("pressboxd-art-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&s.cache_dir);
+        let s = Arc::new(s);
+        let image = |path: &str| Some(format!("http://{addr}/{path}"));
+        // The feed's, and an episode's that isn't there.
+        s.write({
+            let (feed, episode) = (image("art.png"), image("gone.png"));
+            move |db| {
+                let shared = "https://shared.example/";
+                db.record_fetch(
+                    shared,
+                    1,
+                    &crate::db::FetchResult {
+                        image: feed,
+                        ..Default::default()
+                    },
+                )?;
+                let media = Some(pressbox_api::Media {
+                    image: episode,
+                    ..Default::default()
+                });
+                let item = NewItem {
+                    guid: "e".into(),
+                    title: "e".into(),
+                    url: None,
+                    author: None,
+                    summary: None,
+                    content: None,
+                    published: Some(9),
+                    media,
+                };
+                db.upsert_items(shared, 1, &[item])
+            }
+        })
+        .await
+        .unwrap();
+
+        let (_, body) = call(&s, "GET", "/api/v1/feeds", None, Some(&anna)).await;
+        let feeds: Vec<Feed> = serde_json::from_str(&body).unwrap();
+        let feed = feeds[0].image_id.clone().unwrap();
+        let (_, body) = call(&s, "GET", "/api/v1/items", None, Some(&anna)).await;
+        let items: ItemPage = serde_json::from_str(&body).unwrap();
+        let episode = items.items[0].media.as_ref().unwrap().image_id.clone();
+
+        let get = async |uri: String, etag: Option<String>| {
+            let mut req = Request::get(format!("/api/v1/images/{uri}"))
+                .header(AUTHORIZATION, format!("Bearer {anna}"));
+            if let Some(etag) = etag {
+                req = req.header(IF_NONE_MATCH, etag);
+            }
+            let resp = router(s.clone())
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (parts, body) = resp.into_parts();
+            (parts, body.collect().await.unwrap().to_bytes())
+        };
+        for (query, side) in [
+            ("", 600),
+            ("?size=200", 200),
+            ("?size=64", 200),
+            ("?size=9000", 600),
+        ] {
+            let (parts, body) = get(format!("{feed}{query}"), None).await;
+            assert_eq!(parts.status, StatusCode::OK);
+            assert_eq!(parts.headers[CONTENT_TYPE], "image/jpeg");
+            assert_eq!(image::load_from_memory(&body).unwrap().width(), side);
+            // Asking again with what it got: nothing to send.
+            let etag = parts.headers[ETAG].to_str().unwrap().to_owned();
+            let (parts, body) = get(format!("{feed}{query}"), Some(etag)).await;
+            assert_eq!(parts.status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
+        }
+        let (parts, _) = get(episode.unwrap(), None).await;
+        assert_eq!(parts.status, StatusCode::BAD_GATEWAY);
+        for unknown in ["0123", "..%2F..%2Fetc%2Fpasswd"] {
+            let (parts, _) = get(unknown.into(), None).await;
+            assert_eq!(parts.status, StatusCode::NOT_FOUND);
+        }
+        std::fs::remove_dir_all(&s.cache_dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn only_admins_list_pairings() {
         let (s, chris, anna) = household().await;
         let (_, body) = call(&s, "POST", "/api/v1/pair", Some(r#"{"name":"x"}"#), None).await;
@@ -2005,7 +2407,7 @@ mod tests {
 
         // Once the failure is old enough, it is tried again.
         for at in s.media_failures.lock().unwrap().values_mut() {
-            *at -= MEDIA_FILE_RETRY;
+            *at -= crate::MEDIA_FILE_RETRY;
         }
         call(&s, "GET", "/api/v1/items/3/chapters", None, T).await;
         assert_eq!(hits.load(Ordering::SeqCst), 2);

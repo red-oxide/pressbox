@@ -14,6 +14,8 @@
 //! | GET    | /admin/pairings                |                 | `[PendingPairing]` |
 //! | POST   | /admin/pairings/{code}/approve | `ApproveRequest`| `Approved`         |
 //! | DELETE | /admin/pairings/{code}         |                 | 204                |
+//! | GET    | /admin/feed-requests           |                 | `[FeedRequest]`    |
+//! | DELETE | /admin/feed-requests/{id}      |                 | 204                |
 //! | POST   | /admin/backup                  | `BackupRequest` | `BackupResult`     |
 //! | GET    | /admin/opml?user=NAME          |                 | OPML document      |
 //! | POST   | /admin/refresh                 |                 | 202                |
@@ -35,7 +37,7 @@ use axum::{
     routing::{delete, get, post},
 };
 use pressbox_api::{
-    ApproveRequest, Approved, BackupRequest, BackupResult, Device, Feed, NewDevice,
+    ApproveRequest, Approved, BackupRequest, BackupResult, Device, Feed, FeedRequest, NewDevice,
     NewDeviceRequest, Status, UserInfo,
 };
 
@@ -57,6 +59,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/admin/pairings", get(api::pairings))
         .route("/admin/pairings/{code}/approve", post(approve))
         .route("/admin/pairings/{code}", delete(api::deny))
+        .route("/admin/feed-requests", get(feed_requests))
+        .route("/admin/feed-requests/{id}", delete(dismiss_request))
         .route("/admin/backup", post(backup))
         .route("/admin/opml", get(opml))
         .route(
@@ -114,8 +118,8 @@ pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
-    let (counts, (moved_feeds, gone_feeds)) = state
-        .read(|db| Ok((db.counts()?, db.moved_and_gone()?)))
+    let (counts, pushed_feeds, (moved_feeds, gone_feeds)) = state
+        .read(|db| Ok((db.counts()?, db.pushed_feeds(now())?, db.moved_and_gone()?)))
         .await?;
     Ok(Json(Status {
         feeds: counts.feeds,
@@ -125,6 +129,7 @@ async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
         users: counts.users,
         devices: counts.devices,
         pending_pairings: u32::try_from(state.pairings.count(now())).unwrap_or(u32::MAX),
+        pushed_feeds,
         moved_feeds,
         gone_feeds,
     }))
@@ -190,6 +195,21 @@ async fn remove_device(
         tracing::info!("revoked device {name:?}");
     }
     found(removed)
+}
+
+async fn feed_requests(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<FeedRequest>>> {
+    Ok(Json(state.read(|db| db.feed_requests(None)).await?))
+}
+
+async fn dismiss_request(
+    State(state): State<Arc<AppState>>,
+    UrlPath(id): UrlPath<i64>,
+) -> ApiResult<StatusCode> {
+    found(
+        state
+            .write(move |db| db.remove_feed_request(id, None))
+            .await?,
+    )
 }
 
 async fn backup(
@@ -523,6 +543,7 @@ mod tests {
             moved_to: None,
             archived,
             image: None,
+            image_id: None,
             medium: None,
             episodes: 0,
             unread_episodes: 0,
@@ -588,6 +609,23 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         backups_in(dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lists_and_dismisses_feed_requests() {
+        let s = state(TWO_USERS, &temp_dir("requests"));
+        let anna = s.db().user("anna").unwrap().unwrap().id;
+        s.db()
+            .add_feed_request(anna, "https://example.org/", &[], 1)
+            .unwrap();
+        let (_, body) = call(&s, "GET", "/admin/feed-requests", None).await;
+        let requests: Vec<FeedRequest> = serde_json::from_str(&body).unwrap();
+        assert_eq!(requests[0].user, "anna");
+        let uri = format!("/admin/feed-requests/{}", requests[0].id);
+        let gone = call(&s, "DELETE", &uri, None).await.0;
+        assert_eq!(gone, StatusCode::NO_CONTENT);
+        let gone = call(&s, "DELETE", &uri, None).await.0;
+        assert_eq!(gone, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -70,6 +70,11 @@ Moving from another reader? Export OPML from it and run
 you don't know, `pressboxctl discover https://example.org` finds its feeds and
 prints them as Nix.
 
+Apps can ask for a feed. `pressboxctl requests` lists what people asked for, as
+Nix to paste into `feeds` or into one person's `users.<name>.feeds`. A request
+goes away once the person who asked follows the feed, or with
+`pressboxctl dismiss`.
+
 Some feeds carry only a summary or the first paragraph. For those, set
 `fullText = true` on the feed: pressbox fetches each new item's page and keeps
 its main content (the article, without navigation, ads or comments), sanitized
@@ -103,6 +108,7 @@ clients until they unstar them. Adding it back resumes it.
 | `maxItemsPerFeed` | `500` | Starred items are never pruned |
 | `maxAgeDays` | `null` | Remove items older than this (starred ones stay) |
 | `behindProxy` | `false` | Behind a reverse proxy or `tailscale serve`; see [Pairing](./pairing.md) |
+| `publicUrl` | `null` | Where the internet can reach this server, for [feeds that push](#feeds-that-push) |
 | `fetchPrivateAddresses` | `false` | Also fetch what feeds link to from private addresses |
 | `backup.enable` | `true` | Daily copy to `/var/lib/private/pressbox/backups` |
 | `backup.schedule` | `daily` | systemd OnCalendar |
@@ -135,6 +141,37 @@ pressbox: starred items are kept, but the rest are fetched again and start
 unread. A feed that is gone for good (410) is listed too, and is only tried once
 a day.
 
+#### Feeds that push
+
+Many blogs and podcasts have a hub that says when they change
+([WebSub](https://www.w3.org/TR/websub/)). If the internet can reach your server,
+say where, and new items arrive within seconds:
+
+```nix
+{
+  services.pressbox.publicUrl = "https://rss.example.org";
+}
+```
+
+pressboxd then asks each feed's hub to call it, and fetches the feed when it
+does. It doesn't use what the hub sends, so a hub can't make up items. Such feeds
+are still fetched every four hours (or less often, if their interval is longer),
+in case a hub goes quiet. `pressboxctl status` says how many feeds push.
+
+Hubs only call paths under `/websub/`, so nothing else has to be public. With
+Caddy, for a server that is otherwise private:
+
+```
+rss.example.org {
+	handle /websub/* {
+		reverse_proxy 127.0.0.1:8470
+	}
+	respond 404
+}
+```
+
+Without `publicUrl`, feeds are fetched on their schedule and no hub is asked.
+
 Feed HTML is cleaned when it is stored: scripts, styles, iframes, forms and
 event handlers are dropped, links get `rel="noopener noreferrer"`, relative URLs
 are made absolute, and tracking pixels (1×1 images and known tracker hosts) are
@@ -143,6 +180,12 @@ removed. Every item's text is indexed for full-text search.
 Each feed keeps its newest `maxItemsPerFeed` items. With `maxAgeDays` set, items
 published longer ago are removed too, and not stored when a feed still lists
 them. Starred items are kept either way.
+
+Feed and episode artwork is fetched when a client first asks for it, scaled
+down, and kept in `/var/cache/pressbox`, so clients load small images from the
+server rather than large ones from every podcast's host. Artwork nobody has
+looked at for two months is deleted. The directory isn't backed up and can be
+emptied at any time.
 
 ### systemd
 

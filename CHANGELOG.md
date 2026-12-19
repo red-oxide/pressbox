@@ -47,6 +47,9 @@ own releases.
 
 ### Server
 
+- `GET /api/v1/events` tells connected clients when something changes, with their
+  unread counts, as server-sent events. They no longer have to poll.
+
 - `GET /api/v1/changes` says what changed for a user since an earlier call: new,
   updated and removed items, read, starred and position changes, and Up Next. A
   client with its own copy no longer has to fetch its lists again.
@@ -64,6 +67,19 @@ own releases.
   (`hourly`, `daily` or `weekly`) and `keep`. The NixOS module still uses a
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
+
+- Feeds with a WebSub hub arrive within seconds, and are fetched less often, if
+  the internet can reach the server: set `publicUrl` (`public_url`). Hubs call
+  `/websub/`, which needs no token.
+
+- `GET /api/v1/images/{id}` has feed and episode artwork scaled down to 200 or 600
+  pixels, fetched once and kept in the cache directory, so clients don't download
+  full-size artwork from every podcast's host. A feed's and an episode's
+  `image_id` are its ids.
+
+- Apps can ask for feeds, with `/api/v1/feed-requests`. `pressboxctl requests`
+  prints them as configuration to paste, and a request goes away once its feed is
+  added.
 
 - `GET /api/v1/devices` lists where a user is signed in, and
   `DELETE /api/v1/devices/{name}` signs a device out: their own, or anyone's for

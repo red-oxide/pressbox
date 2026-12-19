@@ -39,6 +39,7 @@
               tokenFile = token;
               openFirewall = true;
               behindProxy = true;
+              publicUrl = "https://rss.example.org";
               fetchPrivateAddresses = true;
               maxAgeDays = 90;
               inherit feeds;
@@ -127,6 +128,7 @@
             [ ];
           assert expect "firewall" nixos.config.networking.firewall.allowedTCPPorts [ 8470 ];
           assert expect "RuntimeDirectory" service.serviceConfig.RuntimeDirectory "pressbox";
+          assert expect "CacheDirectory" service.serviceConfig.CacheDirectory "pressbox";
           assert expect "pressboxctl on PATH"
             (builtins.elem config.packages.pressboxd nixos.config.environment.systemPackages)
             true;
@@ -145,6 +147,7 @@
               and .feeds.lwn == { url: "https://lwn.net/headlines/rss", tags: [], full_text: false }
               and .feeds.nixos.full_text == true
               and .behind_proxy == true
+              and .public_url == "https://rss.example.org"
               and .fetch_private_addresses == true
               and .max_age_days == 90
               and .feeds.nixos.title == "NixOS"

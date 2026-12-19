@@ -34,6 +34,10 @@ pub struct ParsedFeed {
     /// The feed's artwork and `podcast:medium`.
     pub image: Option<String>,
     pub medium: Option<String>,
+    /// The WebSub hub that says when the feed changes, and what the feed calls
+    /// itself there.
+    pub hub: Option<String>,
+    pub topic: Option<String>,
 }
 
 /// An entry as the feed sent it, not yet sanitized.
@@ -171,6 +175,11 @@ pub fn parse_raw(body: &[u8], uri: Option<&str>) -> Result<(ParsedFeed, Vec<RawI
         let logo = feed.logo.or(feed.icon)?;
         media::http_url(&logo.uri, feed_url)
     });
+    let link = |rel: &str| {
+        let mut links = feed.links.iter();
+        let link = links.find(|l| l.rel.as_deref() == Some(rel))?;
+        media::http_url(&link.href, feed_url)
+    };
     let parsed = ParsedFeed {
         title: feed
             .title
@@ -178,6 +187,8 @@ pub fn parse_raw(body: &[u8], uri: Option<&str>) -> Result<(ParsedFeed, Vec<RawI
         site_url: alternate(&feed.links).and_then(|l| media::http_url(&l.href, feed_url)),
         image,
         medium,
+        hub: link("hub"),
+        topic: link("self"),
     };
     Ok((parsed, items))
 }
@@ -285,6 +296,8 @@ mod tests {
             </feed>"#;
         let (meta, items) = parse(atom, None).unwrap();
         assert_eq!(meta.site_url.as_deref(), Some("https://example.com/"));
+        assert_eq!(meta.topic.as_deref(), Some("https://example.com/atom.xml"));
+        assert_eq!(meta.hub, None);
         assert_eq!(items[0].url.as_deref(), Some("https://example.com/post"));
         assert_eq!(items[0].author.as_deref(), Some("Chris"));
         assert_eq!(items[0].content.as_deref(), Some("<b>body</b>"));

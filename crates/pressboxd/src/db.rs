@@ -13,11 +13,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo};
+use pressbox_api::{
+    ChangeEvent, Changes, Device, Feed, FeedRequest, FoundFeed, Item, ItemPage, ItemQuery, Media,
+    MovedFeed, UserInfo,
+};
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
 use crate::{
     config::Config,
+    images,
     parse::{NewItem, hash_fields, media_json},
     sanitize,
 };
@@ -298,6 +302,44 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sources ADD COLUMN moved_to TEXT;
     ALTER TABLE sources ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
     ",
+    // 14: feeds people asked for, with what was found at the address they gave
+    // (the API's `[FoundFeed]` in JSON).
+    r"
+    CREATE TABLE feed_requests (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        url       TEXT NOT NULL,
+        feeds     TEXT NOT NULL,
+        requested INTEGER NOT NULL,
+        UNIQUE (user_id, url)
+    );
+    ",
+    // 15: the artwork URLs feeds gave, by the id clients ask for them with.
+    // `list_images` then adds those of the feeds and items there already are.
+    r"
+    CREATE TABLE images (
+        id  TEXT PRIMARY KEY,
+        url TEXT NOT NULL
+    ) WITHOUT ROWID;
+    ",
+    // 16: WebSub. The hub a feed names, what the feed is called there, and the
+    // secret part of the address the hub calls. `base` is the `public_url` it
+    // was told, `asked` when, `expires` when its promise to call runs out (0:
+    // none yet), and `renew` when to ask (again). `sources.pinged` is when a
+    // hub last said the feed changed, until that has been looked into.
+    r"
+    CREATE TABLE hubs (
+        source   TEXT PRIMARY KEY REFERENCES sources(url) ON DELETE CASCADE,
+        hub      TEXT NOT NULL,
+        topic    TEXT NOT NULL,
+        callback TEXT NOT NULL UNIQUE,
+        base     TEXT,
+        asked    INTEGER NOT NULL DEFAULT 0,
+        expires  INTEGER NOT NULL DEFAULT 0,
+        renew    INTEGER NOT NULL DEFAULT 0
+    );
+    ALTER TABLE sources ADD COLUMN pinged INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -309,6 +351,14 @@ pub const FAILING_REFRESH_GAP: i64 = 600;
 /// How long a deleted item is reported as removed, in seconds. A client
 /// that last synced longer ago starts over.
 const REMOVED_KEPT: i64 = 30 * 86_400;
+
+/// The shortest time between fetches of a feed whose hub keeps calling.
+const CALLED_GAP: i64 = 10;
+/// How long after a hub's call to look again, when nothing new was there.
+const LOOK_AGAIN: i64 = 120;
+
+/// The most feed requests a user can have waiting.
+const MAX_FEED_REQUESTS: u32 = 20;
 
 /// The most episodes a user's queue holds.
 pub const MAX_QUEUE: usize = 500;
@@ -326,6 +376,18 @@ pub struct FetchTarget {
     pub fail_count: u32,
     /// Whether any follower wants full articles fetched.
     pub full_text: bool,
+    /// Whether the feed's hub says when it changes.
+    pub pushed: bool,
+}
+
+/// A hub to ask for a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubTarget {
+    /// The feed URL.
+    pub source: String,
+    pub hub: String,
+    pub topic: String,
+    pub callback: String,
 }
 
 /// The outcome of polling a feed.
@@ -339,6 +401,9 @@ pub struct FetchResult {
     pub image: Option<String>,
     pub medium: Option<String>,
     pub error: Option<String>,
+    /// The feed's WebSub hub, and what the feed calls itself there.
+    pub hub: Option<String>,
+    pub topic: Option<String>,
     /// The server answered 304: the feed is as last read, so its artwork and
     /// medium stay as stored rather than being cleared.
     pub not_modified: bool,
@@ -439,6 +504,7 @@ impl Db {
             match number {
                 2 => self.reindex_all()?,
                 4 => self.rebuild_search()?,
+                15 => self.list_images()?,
                 _ => {}
             }
         }
@@ -450,6 +516,35 @@ impl Db {
             bail!("database is inconsistent after migrating (table {table})");
         }
         Ok(())
+    }
+
+    /// Gives the artwork of every stored feed and item its id. Run once when
+    /// upgrading from a version without `images`.
+    fn list_images(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let urls: Vec<String> = tx
+            .prepare(
+                "SELECT image FROM sources WHERE image IS NOT NULL
+                 UNION
+                 SELECT json_extract(media, '$.image') FROM items
+                 WHERE json_extract(media, '$.image') IS NOT NULL",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for url in urls {
+            add_image(&tx, &url)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The artwork URL an id stands for.
+    pub fn image_url(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT url FROM images WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?)
     }
 
     /// Re-sanitizes every stored item and rebuilds the search index. Run once
@@ -652,6 +747,13 @@ impl Db {
                 )?;
             }
             collect_garbage(&tx)?;
+            tx.execute(
+                "DELETE FROM feed_requests WHERE EXISTS (
+                     SELECT 1 FROM json_each(feeds) found JOIN subscriptions s
+                       ON s.source = json_extract(found.value, '$.url')
+                     WHERE s.user_id = feed_requests.user_id AND s.archived = 0)",
+                [],
+            )?;
         }
         // Following a feed someone else already did, or no longer following
         // one they still do, changes what a user sees without any item
@@ -681,15 +783,7 @@ impl Db {
     ) -> Result<Changes> {
         // Read before the changes: one made in between is then seen again
         // next time rather than missed.
-        let latest: i64 = self
-            .conn
-            .query_row(
-                "SELECT seq FROM sqlite_sequence WHERE name = 'changes'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let latest = self.latest_change()?;
         let start = |reset| Changes {
             next: format!("{latest}.{now}"),
             reset,
@@ -755,6 +849,57 @@ impl Db {
         Ok(changes)
     }
 
+    /// The number of the latest change there was, for anyone.
+    pub fn latest_change(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT seq FROM sqlite_sequence WHERE name = 'changes'")?
+            .query_row([], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// What kind of things changed for a user after the change numbered
+    /// `since`, and their unread counts; `None` if nothing did. Without
+    /// `since`, everything counts as changed.
+    pub fn change_event(&self, user: i64, since: Option<i64>) -> Result<Option<ChangeEvent>> {
+        let (items, queue) = match since {
+            None => (true, true),
+            Some(since) => self
+                .conn
+                .prepare_cached(&format!(
+                    "SELECT COALESCE(MAX(c.item_id != 0), 0), COALESCE(MAX(c.item_id = 0), 0)
+                     FROM changes c WHERE c.seq > ?2 AND (c.user_id = ?1
+                       OR (c.user_id = 0 AND (c.gone = 1 OR EXISTS (
+                           SELECT 1 FROM items i {USER_JOINS}
+                           WHERE i.id = c.item_id AND {VISIBLE}))))"
+                ))?
+                .query_row(params![user, since], |r| Ok((r.get(0)?, r.get(1)?)))?,
+        };
+        if !items && !queue {
+            return Ok(None);
+        }
+        let feeds = self.feeds(user)?;
+        Ok(Some(ChangeEvent {
+            items,
+            queue,
+            unread: feeds.iter().map(|f| f.unread).sum(),
+            unread_episodes: feeds.iter().map(|f| f.unread_episodes).sum(),
+        }))
+    }
+
+    /// Whether a device (or, for `None`, the static token) still signs in as
+    /// this user.
+    pub fn signed_in(&self, user: i64, device: Option<&str>) -> Result<bool> {
+        let Some(device) = device else {
+            return Ok(true);
+        };
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM devices WHERE name = ?2 AND user_id = ?1")?
+            .exists(params![user, device])?)
+    }
+
     /// Whether changes after `since` can't all be told any more: the user's
     /// feeds changed, or deleted items were forgotten. Or the database was
     /// restored from a backup and has counted past `since` again: then the
@@ -807,7 +952,8 @@ impl Db {
                      WHERE source = src.url AND archived = 0),
                     src.fail_count,
                     (SELECT MAX(full_text) FROM subscriptions
-                     WHERE source = src.url AND archived = 0)
+                     WHERE source = src.url AND archived = 0),
+                    EXISTS (SELECT 1 FROM hubs WHERE source = src.url AND expires > ?1)
              FROM sources src
              WHERE src.next_fetch <= ?1
                AND EXISTS (SELECT 1 FROM subscriptions WHERE source = src.url AND archived = 0)
@@ -821,6 +967,7 @@ impl Db {
                 interval: r.get::<_, i64>(3)?.try_into().unwrap_or(1800),
                 fail_count: r.get(4)?,
                 full_text: r.get(5)?,
+                pushed: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -894,8 +1041,140 @@ impl Db {
                     result.moved_to,
                 ],
             )?;
+            if let Some(image) = &result.image {
+                add_image(&self.conn, image)?;
+            }
+            if !result.not_modified {
+                self.set_hub(url, result)?;
+            }
         }
         Ok(())
+    }
+
+    /// Stores the hub a feed names now, if any. A subscription there already is
+    /// goes on if it is still for the same.
+    fn set_hub(&self, url: &str, result: &FetchResult) -> Result<()> {
+        let Some(hub) = &result.hub else {
+            self.conn
+                .prepare_cached("DELETE FROM hubs WHERE source = ?1")?
+                .execute([url])?;
+            return Ok(());
+        };
+        let topic = result.topic.as_deref().unwrap_or(url);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO hubs (source, hub, topic, callback) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (source) DO UPDATE SET
+                    hub = excluded.hub, topic = excluded.topic, callback = excluded.callback,
+                    asked = 0, expires = 0, renew = 0
+                 WHERE hub != excluded.hub OR topic != excluded.topic",
+            )?
+            .execute(params![url, hub, topic, crate::pairing::new_token()])?;
+        Ok(())
+    }
+
+    /// The hubs to ask to call at `base`: ones not asked yet, or not for this
+    /// `base`, and those whose time is nearly up. Each then counts as asked, and
+    /// is left alone for `patience` seconds unless it answers.
+    pub fn hubs_to_ask(&self, base: &str, now: i64, patience: i64) -> Result<Vec<HubTarget>> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE hubs SET expires = CASE WHEN base IS ?1 THEN expires ELSE 0 END,
+                base = ?1, asked = ?2, renew = ?2 + ?3
+             WHERE (renew <= ?2 OR base IS NOT ?1)
+               AND source IN (SELECT source FROM subscriptions WHERE archived = 0)
+             RETURNING source, hub, topic, callback",
+        )?;
+        let rows = stmt.query_map(params![base, now, patience], |r| {
+            Ok(HubTarget {
+                source: r.get(0)?,
+                hub: r.get(1)?,
+                topic: r.get(2)?,
+                callback: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A hub will call for `lease` seconds. Returns the feed, or `None` if it
+    /// wasn't asked (lately) about this topic.
+    pub fn hub_agreed(
+        &self,
+        callback: &str,
+        topic: &str,
+        lease: i64,
+        now: i64,
+    ) -> Result<Option<String>> {
+        // Renewed a day early, or with a quarter of a short lease left.
+        let early = (lease / 4).min(86_400);
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE hubs SET expires = ?3 + ?4, renew = ?3 + ?4 - ?5
+                 WHERE callback = ?1 AND topic = ?2 AND asked > ?3 - 86400
+                 RETURNING source",
+                params![callback, topic, now, lease, early],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A hub won't call, so it isn't asked again before `again`. Returns the
+    /// feed, if there is such a subscription.
+    pub fn hub_denied(&self, callback: &str, topic: &str, again: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE hubs SET expires = 0, renew = ?3 WHERE callback = ?1 AND topic = ?2
+                 RETURNING source",
+                params![callback, topic, again],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A hub says a feed changed: makes it due, though not within a few seconds
+    /// of the last fetch. Returns the feed, if there is such a subscription.
+    pub fn hub_called(&self, callback: &str, now: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE sources SET pinged = ?2,
+                    next_fetch = MIN(next_fetch, MAX(?2, COALESCE(last_fetched, 0) + ?3))
+                 WHERE url = (SELECT source FROM hubs WHERE callback = ?1 AND asked > 0)
+                 RETURNING url",
+                params![callback, now, CALLED_GAP],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// After a fetch that began at `began`: whether the hub's last call has been
+    /// looked into. If it called since, the feed is due again. If nothing new
+    /// was there, the hub was quicker than the feed's own server (a cache in
+    /// front of it, usually), so it is looked at once more shortly.
+    pub fn record_call_answered(&self, url: &str, began: i64, new_items: bool) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE sources SET
+                    next_fetch = CASE
+                        WHEN pinged > ?2 THEN MIN(next_fetch, ?2 + ?4)
+                        WHEN ?3 THEN next_fetch
+                        ELSE MIN(next_fetch, ?2 + ?5) END,
+                    pinged = CASE WHEN pinged > ?2 THEN pinged ELSE 0 END
+                 WHERE url = ?1 AND pinged > 0 AND fail_count = 0",
+            )?
+            .execute(params![url, began, new_items, CALLED_GAP, LOOK_AGAIN])?;
+        Ok(())
+    }
+
+    /// How many feeds have a hub that says when they change.
+    pub fn pushed_feeds(&self, now: i64) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM hubs WHERE expires > ?1
+               AND source IN (SELECT source FROM subscriptions WHERE archived = 0)",
+            [now],
+            |r| r.get(0),
+        )?)
     }
 
     /// Inserts new items and refreshes the text of changed ones, keeping the
@@ -966,6 +1245,7 @@ impl Db {
                     .optional()?;
                 let digest = digest(item);
                 let media = media_json(item.media.as_ref());
+                let image = item.media.as_ref().and_then(|m| m.image.as_deref());
                 let (id, article) = match stored {
                     None => {
                         inserted += 1;
@@ -1014,6 +1294,9 @@ impl Db {
                         (id, article)
                     }
                 };
+                if let Some(image) = image {
+                    add_image(&tx, image)?;
+                }
                 let body = match article {
                     Some(article) => sanitize::text(&article),
                     None => search_body(item.summary.as_deref(), item.content.as_deref()),
@@ -1105,6 +1388,7 @@ impl Db {
                 last_fetched: r.get(7)?,
                 last_error: r.get(8)?,
                 archived: r.get(9)?,
+                image_id: r.get::<_, Option<String>>(10)?.map(|url| images::id(&url)),
                 image: r.get(10)?,
                 medium: r.get(11)?,
                 episodes: r.get(12)?,
@@ -1567,6 +1851,78 @@ impl Db {
         Ok(found.map(|(user, _)| user))
     }
 
+    /// Records that a user would like to follow one of `feeds`, found at
+    /// `url`. Asking again updates the request there is.
+    pub fn add_feed_request(
+        &self,
+        user: i64,
+        url: &str,
+        feeds: &[FoundFeed],
+        now: i64,
+    ) -> Result<Requested> {
+        let found = serde_json::to_string(feeds)?;
+        let follows = self
+            .conn
+            .prepare(
+                "SELECT 1 FROM subscriptions WHERE user_id = ?1 AND archived = 0
+                   AND source IN (SELECT json_extract(value, '$.url') FROM json_each(?2))",
+            )?
+            .exists(params![user, found])?;
+        if follows {
+            return Ok(Requested::Followed);
+        }
+        let others: u32 = self.conn.query_row(
+            "SELECT COUNT(*) FROM feed_requests WHERE user_id = ?1 AND url != ?2",
+            params![user, url],
+            |r| r.get(0),
+        )?;
+        if others >= MAX_FEED_REQUESTS {
+            return Ok(Requested::TooMany);
+        }
+        self.conn.execute(
+            "INSERT INTO feed_requests (user_id, url, feeds, requested) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id, url) DO UPDATE SET feeds = excluded.feeds",
+            params![user, url, found, now],
+        )?;
+        let request = self
+            .feed_requests(Some(user))?
+            .into_iter()
+            .find(|r| r.url == url);
+        Ok(Requested::Added(
+            request.context("the request was just stored")?,
+        ))
+    }
+
+    /// The feed requests of `user`, or of everyone, oldest first.
+    pub fn feed_requests(&self, user: Option<i64>) -> Result<Vec<FeedRequest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, u.name, r.url, r.feeds, r.requested FROM feed_requests r
+             JOIN users u ON u.id = r.user_id
+             WHERE ?1 IS NULL OR u.id = ?1
+             ORDER BY r.requested, r.id",
+        )?;
+        let rows = stmt.query_map([user], |r| {
+            let feeds: String = r.get(3)?;
+            Ok(FeedRequest {
+                id: r.get(0)?,
+                user: r.get(1)?,
+                url: r.get(2)?,
+                feeds: serde_json::from_str(&feeds).unwrap_or_default(),
+                requested: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns false if there is no such request, or it isn't `user`'s, when
+    /// one is given.
+    pub fn remove_feed_request(&self, id: i64, user: Option<i64>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM feed_requests WHERE id = ?1 AND (?2 IS NULL OR user_id = ?2)",
+            params![id, user],
+        )? > 0)
+    }
+
     /// The devices of `user`, or of everyone.
     pub fn devices(&self, user: Option<i64>) -> Result<Vec<Device>> {
         let mut stmt = self.conn.prepare(
@@ -1786,6 +2142,16 @@ impl Column {
     }
 }
 
+/// What came of asking for a feed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Requested {
+    Added(FeedRequest),
+    /// The user follows it already.
+    Followed,
+    /// The user has [`MAX_FEED_REQUESTS`] already.
+    TooMany,
+}
+
 /// What came of changing a user's state for an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Write {
@@ -1794,6 +2160,13 @@ enum Write {
     Stale,
     /// The user can't see the item, or there is none.
     NoItem,
+}
+
+/// Lets clients ask for the artwork at `url`, by its id.
+fn add_image(conn: &Connection, url: &str) -> Result<()> {
+    conn.prepare_cached("INSERT OR IGNORE INTO images (id, url) VALUES (?1, ?2)")?
+        .execute([&images::id(url), url])?;
+    Ok(())
 }
 
 /// Records that a user's queue changed, and returns the change's number.
@@ -1875,7 +2248,11 @@ fn item_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
         // is left out rather than failing the list.
         media: r
             .get::<_, Option<String>>(9)?
-            .and_then(|m| serde_json::from_str(&m).ok()),
+            .and_then(|m| serde_json::from_str::<Media>(&m).ok())
+            .map(|media| Media {
+                image_id: media.image.as_deref().map(images::id),
+                ..media
+            }),
         position: r.get(10)?,
         content: r.get(11)?,
     })
@@ -2819,6 +3196,100 @@ mod tests {
     }
 
     #[test]
+    fn keeps_up_with_hubs() {
+        const A: &str = "https://a.example/";
+        let mut db = Db::open_in_memory().unwrap();
+        db.sync(&config(&format!("[feeds.a]\nurl = {A:?}")))
+            .unwrap();
+        let fetched = |db: &Db, at: i64, hub: Option<&str>, new: bool| {
+            let result = FetchResult {
+                hub: hub.map(str::to_owned),
+                next_fetch: at + 1800,
+                ..FetchResult::default()
+            };
+            db.record_fetch(A, at, &result).unwrap();
+            db.record_call_answered(A, at, new).unwrap();
+        };
+        let ask = |db: &Db, base: &str, at: i64| db.hubs_to_ask(base, at, 100).unwrap();
+        let hub = Some("https://hub.example/");
+        fetched(&db, 1000, hub, true);
+        let first = ask(&db, "https://me.example", 1000).remove(0);
+        assert_eq!(first.topic, A, "itself, if it doesn't say");
+        assert!(ask(&db, "https://me.example", 1099).is_empty());
+        let again = ask(&db, "https://me.example", 1100).remove(0);
+        assert_eq!(again, first, "no answer: asked again, the same way");
+
+        let agreed = |db: &Db, at| db.hub_agreed(&first.callback, A, 4000, at).unwrap();
+        assert_eq!(agreed(&db, 1100).as_deref(), Some(A));
+        assert!(
+            db.due_targets(9999, 1800)
+                .unwrap()
+                .iter()
+                .all(|t| !t.pushed)
+        );
+        assert!(db.due_targets(5000, 1800).unwrap()[0].pushed);
+        // Renewed with a quarter left, and unchanged by the feed naming it again.
+        fetched(&db, 2000, hub, true);
+        assert!(ask(&db, "https://me.example", 4099).is_empty());
+        assert_eq!(ask(&db, "https://me.example", 4100).len(), 1);
+        assert_eq!(db.pushed_feeds(4100).unwrap(), 1, "still good meanwhile");
+        assert_eq!(agreed(&db, 4100 + 90_000), None, "nobody asked lately");
+
+        // Called just after a fetch: not at once. Nothing new: soon again, but
+        // only once.
+        let due = |db: &Db| db.next_due().unwrap().unwrap();
+        fetched(&db, 5000, hub, true);
+        db.hub_called(&first.callback, 5001).unwrap();
+        assert_eq!(due(&db), 5000 + CALLED_GAP);
+        fetched(&db, 5010, hub, false);
+        assert_eq!(due(&db), 5010 + LOOK_AGAIN);
+        fetched(&db, 5130, hub, false);
+        assert_eq!(due(&db), 5130 + 1800);
+        // Called during a fetch, which may have missed it.
+        db.hub_called(&first.callback, 6001).unwrap();
+        fetched(&db, 6000, hub, true);
+        assert_eq!(due(&db), 6000 + CALLED_GAP);
+        fetched(&db, 6010, hub, true);
+        assert_eq!(due(&db), 6010 + 1800);
+
+        // A new address for this server, then another hub, then none.
+        assert_eq!(ask(&db, "https://moved.example", 6011).len(), 1);
+        assert_eq!(db.pushed_feeds(6011).unwrap(), 0);
+        fetched(&db, 7000, Some("https://other.example/"), true);
+        let other = ask(&db, "https://moved.example", 7000).remove(0);
+        assert_ne!(other.callback, first.callback);
+        assert_eq!(db.hub_called(&first.callback, 7001).unwrap(), None);
+        fetched(&db, 8000, None, true);
+        assert!(ask(&db, "https://third.example", 8000).is_empty());
+    }
+
+    #[test]
+    fn a_request_goes_away_with_its_feed() {
+        let (mut db, chris, anna) = two_users();
+        let feed = |url: &str| FoundFeed {
+            url: url.into(),
+            title: None,
+            format: "RSS".into(),
+        };
+        let both = [
+            feed("https://new.example/rss"),
+            feed("https://new.example/atom"),
+        ];
+        for user in [chris, anna] {
+            let added = db.add_feed_request(user, "https://new.example/", &both, 1);
+            assert!(matches!(added.unwrap(), Requested::Added(_)));
+        }
+        // Added for Chris alone: Anna is still waiting.
+        let text =
+            format!("{TWO_USERS}\n[users.chris.feeds.new]\nurl = \"https://new.example/atom\"\n");
+        db.sync(&config(&text)).unwrap();
+        assert!(db.feed_requests(Some(chris)).unwrap().is_empty());
+        assert_eq!(db.feed_requests(None).unwrap().len(), 1);
+        let again = db.add_feed_request(chris, "https://new.example/", &both, 1);
+        assert_eq!(again.unwrap(), Requested::Followed);
+    }
+
+    #[test]
     fn older_changes_lose_to_newer_ones() {
         let (mut db, chris, anna) = two_users();
         let url = db.feeds(chris).unwrap()[0].url.clone();
@@ -3132,6 +3603,27 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(rows, [None, Some("<p>article</p>".to_owned()), None]);
+    }
+
+    #[test]
+    fn migration_15_lists_the_artwork_there_is() {
+        let (mut db, chris, _) = two_users();
+        let url = db.feeds(chris).unwrap()[0].url.clone();
+        let mut one = episode("e", 1);
+        one.media.as_mut().unwrap().image = Some("https://a.example/e.jpg".into());
+        db.upsert_items(&url, 1, &[one, item("plain", Some(1))])
+            .unwrap();
+        db.break_with(&format!(
+            "UPDATE sources SET image = 'https://a.example/f.jpg' WHERE url = '{url}';
+             DROP TABLE images;"
+        ));
+        db.conn.execute_batch(MIGRATIONS[14]).unwrap();
+        db.list_images().unwrap();
+        for art in ["https://a.example/e.jpg", "https://a.example/f.jpg"] {
+            let found = db.image_url(&images::id(art)).unwrap();
+            assert_eq!(found.as_deref(), Some(art));
+        }
+        assert_eq!(db.image_url("0").unwrap(), None);
     }
 
     #[test]

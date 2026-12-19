@@ -27,6 +27,10 @@ max_items_per_feed = 500
 # so pairing requests are limited by the address in its X-Forwarded-For.
 behind_proxy = false
 
+# Where this server can be reached from the internet, if it can. Feeds with a
+# hub (WebSub) then arrive within seconds; hubs call /websub/ there.
+#: public_url = "https://rss.example.org"
+
 # Also fetch what feeds link to (articles, chapters, transcripts) from this
 # machine and private networks. Feeds themselves are always fetched.
 fetch_private_addresses = false
@@ -46,6 +50,10 @@ pairing = true
 
 # Where backups go. By default backups/ next to the database.
 #: backup_dir = "/var/lib/pressbox/backups"
+
+# Where resized artwork is kept. By default systemd's cache directory, or else
+# cache/ next to the database. It can be deleted at any time.
+#: cache_dir = "/var/cache/pressbox"
 
 # Have pressboxd back up its database: "hourly", "daily" or "weekly". Without
 # this section it only does when you run `pressboxctl backup`.

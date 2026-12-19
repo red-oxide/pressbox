@@ -47,6 +47,11 @@ pub struct Config {
     /// server: client addresses then come from its `X-Forwarded-For`.
     #[serde(default)]
     pub behind_proxy: bool,
+    /// Where this server can be reached from the internet, e.g.
+    /// `https://rss.example.org`, if it can. Feeds' hubs are then asked to say
+    /// when a feed changes (WebSub), by calling `/websub/` there.
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Let the URLs feeds supply (article pages for `full_text`, chapters,
     /// transcripts) be fetched from this machine and private networks too.
     /// Off, only public addresses are; the feeds themselves are fetched
@@ -57,6 +62,11 @@ pub struct Config {
     /// database.
     #[serde(default)]
     pub backup_dir: Option<PathBuf>,
+    /// Where artwork is kept, resized. Nothing there is needed: deleted files
+    /// are fetched again. Defaults to `$CACHE_DIRECTORY` under systemd, and
+    /// otherwise to `cache/` next to the database.
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
     /// Have pressboxd back itself up. The NixOS module leaves this out and
     /// runs `pressboxctl backup` from a systemd timer.
     #[serde(default)]
@@ -184,6 +194,17 @@ impl Config {
         if self.backup.is_some_and(|b| b.keep == 0) {
             bail!("backup.keep must be at least 1");
         }
+        if let Some(url) = &self.public_url {
+            let usable = url::Url::parse(url).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.has_host()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            });
+            if !usable {
+                bail!("public_url {url:?} must be like \"https://rss.example.org\"");
+            }
+        }
         validate_feeds("", &self.feeds)?;
         for (name, user) in &self.users {
             if crate::pairing::device_name(name).as_deref() != Some(name.as_str()) {
@@ -260,6 +281,19 @@ impl Config {
             std::env::var_os("RUNTIME_DIRECTORY")
                 .map(|d| PathBuf::from(d).join("control.sock"))
                 .unwrap_or_else(|| self.database_dir().join("pressbox.sock"))
+        })
+    }
+
+    /// `public_url` without a trailing slash.
+    pub fn public_url(&self) -> Option<String> {
+        let url = self.public_url.as_deref()?;
+        Some(url.trim_end_matches('/').to_owned())
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.clone().unwrap_or_else(|| {
+            std::env::var_os("CACHE_DIRECTORY")
+                .map_or_else(|| self.database_dir().join("cache"), PathBuf::from)
         })
     }
 
@@ -355,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn public_url_is_a_plain_address() {
+        let url = |url: &str| Config::parse(&format!("public_url = {url:?}"));
+        let config = url("https://rss.example.org/").unwrap();
+        assert_eq!(config.public_url().unwrap(), "https://rss.example.org");
+        assert_eq!(Config::parse("").unwrap().public_url(), None);
+        for bad in [
+            "rss.example.org",
+            "ftp://a.example/",
+            "https://a.example/?b",
+        ] {
+            assert!(url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn backups_are_taken_when_asked_for() {
         assert_eq!(Config::parse("").unwrap().backup, None);
         let backup = Config::parse("[backup]").unwrap().backup.unwrap();
@@ -386,6 +435,7 @@ mod tests {
             .collect();
         let config = Config::parse(&all).unwrap();
         assert!(config.token_file.is_some() && config.control_socket.is_some());
+        assert_eq!(config.cache_dir(), PathBuf::from("/var/cache/pressbox"));
         assert_eq!(config.token_user.as_deref(), Some("anna"));
         assert!(config.users["chris"].admin);
     }

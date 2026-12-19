@@ -165,6 +165,214 @@
         ]
       }
     },
+    "/api/v1/events": {
+      "get": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Says when something changes for the user, as server-sent events. The first\n`change` event comes right away. The connection stays open until the client\ncloses it, the device is signed out or the server stops; clients then\nconnect again.",
+        "operationId": "streamEvents",
+        "responses": {
+          "200": {
+            "description": "`change` events, each with a `ChangeEvent` as its data",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangeEvent"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/feed-requests": {
+      "get": {
+        "tags": [
+          "feeds"
+        ],
+        "summary": "Feeds the user asked for and doesn't follow yet. Admins see everyone's.",
+        "operationId": "listFeedRequests",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FeedRequest"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      },
+      "post": {
+        "tags": [
+          "feeds"
+        ],
+        "summary": "Asks whoever keeps the configuration to add a feed, by its address or that\nof a site that has one. Takes as long as looking for it does. Asking for the\nsame address again looks again, and keeps the one request.",
+        "operationId": "requestFeed",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewFeedRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedRequest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a web address, or no feed was found there",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user follows that feed already",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests are waiting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The address couldn't be fetched",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/feed-requests/{id}": {
+      "delete": {
+        "tags": [
+          "feeds"
+        ],
+        "summary": "Takes back a feed request, or, for admins, turns anyone's down.",
+        "operationId": "withdrawFeedRequest",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The request's `id`",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done"
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such request, or not this user's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
     "/api/v1/feeds": {
       "get": {
         "tags": [
@@ -244,6 +452,102 @@
           },
           "404": {
             "description": "No such feed, or not this user's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/images/{id}": {
+      "get": {
+        "tags": [
+          "feeds"
+        ],
+        "summary": "Artwork, by the `image_id` of a feed or of an item's `media`, as a JPEG, or\nas a PNG if it is transparent. Fetched once and kept for a month.",
+        "operationId": "getImage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "An `image_id`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "description": "The size wanted, in pixels: 200 or 600 (the default) on the longest\nside. Other values get the next size up. Smaller images aren't enlarged.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The image",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "format": "int32",
+                    "minimum": 0
+                  }
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The client's copy (`If-None-Match`) is current"
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such artwork",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "It couldn't be fetched, or read as an image",
             "content": {
               "application/json": {
                 "schema": {
@@ -1430,6 +1734,38 @@
           }
         }
       },
+      "ChangeEvent": {
+        "type": "object",
+        "description": "The data of each `change` event of `GET /api/v1/events`.",
+        "required": [
+          "items",
+          "queue",
+          "unread",
+          "unread_episodes"
+        ],
+        "properties": {
+          "items": {
+            "type": "boolean",
+            "description": "Items are new, updated or gone, or their read, starred or position\nchanged. `GET /api/v1/changes` says which."
+          },
+          "queue": {
+            "type": "boolean",
+            "description": "Up Next changed."
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The user's unread items now, in all their feeds.",
+            "minimum": 0
+          },
+          "unread_episodes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many of those are podcast episodes.",
+            "minimum": 0
+          }
+        }
+      },
       "Changes": {
         "type": "object",
         "description": "Response to `GET /api/v1/changes`: what is different for this user since\n`since`, as it is now, however often it changed in between.",
@@ -1670,6 +2006,13 @@
             ],
             "description": "The feed's artwork (`itunes:image`, the RSS `<image>`, Atom's logo)."
           },
+          "image_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of `image` for `GET /api/v1/images/{id}`, which has it resized."
+          },
           "last_error": {
             "type": [
               "string",
@@ -1738,6 +2081,43 @@
           }
         }
       },
+      "FeedRequest": {
+        "type": "object",
+        "description": "A feed someone would like to follow. Feeds are declared in the server's\nconfiguration, so an app can only ask whoever keeps it. The request goes\naway once the user follows the feed.",
+        "required": [
+          "id",
+          "user",
+          "url",
+          "feeds",
+          "requested"
+        ],
+        "properties": {
+          "feeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundFeed"
+            },
+            "description": "The feeds found there. Never empty; a site may offer several."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "requested": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When they asked (Unix seconds)."
+          },
+          "url": {
+            "type": "string",
+            "description": "The address they gave."
+          },
+          "user": {
+            "type": "string",
+            "description": "Who asked."
+          }
+        }
+      },
       "Flag": {
         "type": "object",
         "description": "Body for `PUT /api/v1/items/{id}/read` and `PUT /api/v1/items/{id}/starred`.",
@@ -1755,6 +2135,29 @@
           },
           "value": {
             "type": "boolean"
+          }
+        }
+      },
+      "FoundFeed": {
+        "type": "object",
+        "description": "A feed found at an address.",
+        "required": [
+          "url",
+          "format"
+        ],
+        "properties": {
+          "format": {
+            "type": "string",
+            "description": "`RSS`, `Atom` or `JSON Feed`."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
           }
         }
       },
@@ -2032,6 +2435,13 @@
             ],
             "description": "The episode's artwork, if it has its own."
           },
+          "image_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of `image` for `GET /api/v1/images/{id}`, which has it resized."
+          },
           "season": {
             "type": [
               "integer",
@@ -2046,6 +2456,19 @@
               "$ref": "#/components/schemas/TranscriptFile"
             },
             "description": "The `podcast:transcript` files. Clients use `GET\n/api/v1/items/{id}/transcript`, which reads the best one for them."
+          }
+        }
+      },
+      "NewFeedRequest": {
+        "type": "object",
+        "description": "Body for `POST /api/v1/feed-requests`.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "The address of a feed, or of a site that has one."
           }
         }
       },

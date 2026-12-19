@@ -15,10 +15,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use pressbox_api::{
-    ApproveRequest, Approved, BackupRequest, BackupResult, Device, NewDevice, NewDeviceRequest,
-    PendingPairing, Status, UserInfo,
+    ApproveRequest, Approved, BackupRequest, BackupResult, Device, FeedRequest, FoundFeed,
+    NewDevice, NewDeviceRequest, PendingPairing, Status, UserInfo,
 };
 use serde::{Serialize, de::DeserializeOwned};
+
+#[path = "../discover.rs"]
+mod discover;
 
 /// Manage a running pressboxd.
 ///
@@ -72,6 +75,15 @@ enum Command {
     },
     /// Refuse a pairing request.
     Deny { code: String },
+    /// Feeds people asked for in their apps, with the configuration to add.
+    /// A request goes away once its feed is in the configuration.
+    Requests {
+        /// Print them as `[feeds.*]` tables for pressbox.toml instead of Nix.
+        #[arg(long)]
+        toml: bool,
+    },
+    /// Turn down a feed request, by the number `requests` shows.
+    Dismiss { id: i64 },
     /// Write a consistent copy of the database to the backup directory.
     Backup {
         /// Backups to keep; older ones are deleted.
@@ -131,6 +143,13 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
                 "feeds:            {} ({} failing)",
                 s.feeds, s.failing_feeds
             )?;
+            if s.pushed_feeds > 0 {
+                writeln!(
+                    out,
+                    "pushed feeds:     {} (their hubs say when they change)",
+                    s.pushed_feeds
+                )?;
+            }
             if s.archived_feeds > 0 {
                 writeln!(
                     out,
@@ -210,6 +229,19 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
             );
             writeln!(out, "{}", d.token)?;
         }
+        Command::Requests { toml } => {
+            let requests: Vec<FeedRequest> = ctl.json("GET", "/admin/feed-requests", None::<()>)?;
+            if requests.is_empty() {
+                writeln!(out, "no feed requests")?;
+            } else {
+                write!(out, "{}", requests_to_config(&requests, toml))?;
+            }
+        }
+        Command::Dismiss { id } => {
+            ctl.call("DELETE", &format!("/admin/feed-requests/{id}"), None::<()>)
+                .with_context(|| format!("dismissing request {id}"))?;
+            writeln!(out, "dismissed request {id}")?;
+        }
         Command::Pairings => {
             let pending: Vec<PendingPairing> = ctl.json("GET", "/admin/pairings", None::<()>)?;
             if pending.is_empty() {
@@ -270,7 +302,7 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
             let feeds = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(discover(&url))?;
+                .block_on(find_feeds(&url))?;
             if feeds.is_empty() {
                 bail!("no feeds found at {url}");
             }
@@ -582,28 +614,9 @@ fn opml_to_nix(text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// A feed found by `discover`.
-#[derive(Debug, PartialEq, Eq)]
-struct Discovered {
-    url: String,
-    title: Option<String>,
-    /// RSS, Atom or JSON Feed.
-    format: &'static str,
-}
-
-/// Where sites commonly put a feed without announcing it.
-const COMMON_FEED_PATHS: &[&str] = &[
-    "/feed",
-    "/feed.xml",
-    "/rss",
-    "/rss.xml",
-    "/atom.xml",
-    "/index.xml",
-    "/feed.json",
-];
-
-async fn discover(url: &str) -> Result<Vec<Discovered>> {
-    let page = url::Url::parse(url).with_context(|| format!("{url:?} is not a URL"))?;
+/// Finds a site's feeds, from this machine.
+async fn find_feeds(url: &str) -> Result<Vec<FoundFeed>> {
+    url::Url::parse(url).with_context(|| format!("{url:?} is not a URL"))?;
     let http = reqwest::Client::builder()
         .user_agent(concat!("pressboxctl/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
@@ -613,97 +626,50 @@ async fn discover(url: &str) -> Result<Vec<Discovered>> {
         async move {
             let resp = http.get(&url).send().await?.error_for_status()?;
             let final_url = resp.url().to_string();
-            anyhow::Ok((final_url, resp.bytes().await?))
+            anyhow::Ok((final_url, resp.bytes().await?.to_vec()))
         }
     };
-    let (page_url, body) = get(page.to_string())
+    discover::discover(url.to_owned(), get)
         .await
-        .with_context(|| format!("fetching {url}"))?;
-    // Already a feed?
-    if let Some(feed) = as_feed(&page_url, &body) {
-        return Ok(vec![feed]);
-    }
-    let html = String::from_utf8_lossy(&body);
-    let mut candidates = feed_links(&html, &page_url);
-    if candidates.is_empty() {
-        let base = url::Url::parse(&page_url)?;
-        candidates = COMMON_FEED_PATHS
-            .iter()
-            .filter_map(|p| base.join(p).ok().map(String::from))
-            .collect();
-    }
-    let mut found = Vec::new();
-    for candidate in candidates {
-        let Ok((final_url, body)) = get(candidate).await else {
-            continue;
-        };
-        if let Some(feed) = as_feed(&final_url, &body)
-            && !found.iter().any(|f: &Discovered| f.url == feed.url)
-        {
-            found.push(feed);
-        }
-    }
-    Ok(found)
+        .with_context(|| format!("fetching {url}"))
 }
 
-/// The body as a feed, if it parses as one.
-fn as_feed(url: &str, body: &[u8]) -> Option<Discovered> {
-    let feed = feed_rs::parser::parse(body).ok()?;
-    let format = match feed.feed_type {
-        feed_rs::model::FeedType::Atom => "Atom",
-        feed_rs::model::FeedType::JSON => "JSON Feed",
-        _ => "RSS",
-    };
-    Some(Discovered {
-        url: url.to_owned(),
-        title: feed
-            .title
-            .map(|t| t.content.trim().to_owned())
-            .filter(|t| !t.is_empty()),
-        format,
-    })
-}
-
-/// Feed URLs a page announces with `<link rel="alternate" type="…">`,
-/// resolved against the page's URL.
-fn feed_links(html: &str, page_url: &str) -> Vec<String> {
-    const FEED_TYPES: &[&str] = &[
-        "application/rss+xml",
-        "application/atom+xml",
-        "application/feed+json",
-        "application/json",
-        "application/rdf+xml",
-    ];
-    let Ok(page) = url::Url::parse(page_url) else {
-        return Vec::new();
-    };
-    let doc = dom_query::Document::from(html);
-    let base = doc
-        .select("base[href]")
-        .attr("href")
-        .and_then(|b| page.join(&b).ok())
-        .unwrap_or(page);
-    let mut links = Vec::new();
-    for link in doc.select("link[href]").iter() {
-        let rel = link.attr("rel").unwrap_or_default().to_ascii_lowercase();
-        let kind = link.attr("type").unwrap_or_default().to_ascii_lowercase();
-        if !rel.split_whitespace().any(|r| r == "alternate") || !FEED_TYPES.contains(&kind.trim()) {
-            continue;
+/// Feeds people asked for, as Nix or TOML to paste, each under who asked.
+fn requests_to_config(requests: &[FeedRequest], toml: bool) -> String {
+    let mut out = String::from(if toml {
+        "# Add the ones you want to pressbox.toml, as they are for everyone, or under\n\
+         # [users.<name>.feeds.<id>] for one person.\n"
+    } else {
+        "# Add the ones you want to services.pressbox.feeds, for everyone, or to\n\
+         # services.pressbox.users.<name>.feeds, for one person.\n"
+    });
+    let feeds: Vec<FoundFeed> = requests.iter().flat_map(|r| r.feeds.clone()).collect();
+    let mut ids = discovered_ids(&feeds).into_iter();
+    for request in requests {
+        out.push_str(&format!(
+            "\n# Request {}, from {}, {}: {}\n",
+            request.id,
+            request.user,
+            ago(request.requested),
+            request.url
+        ));
+        if request.feeds.len() > 1 {
+            out.push_str("# The site has more than one feed; they may carry the same items.\n");
         }
-        if let Some(url) = link
-            .attr("href")
-            .and_then(|h| base.join(h.trim()).ok())
-            .map(String::from)
-            && !links.contains(&url)
-        {
-            links.push(url);
+        for (id, feed) in ids.by_ref().take(request.feeds.len()) {
+            out.push_str(&format!("# {}\n", feed.format));
+            out.push_str(&if toml {
+                toml_feed(&id, &feed.url, feed.title.as_deref(), &[])
+            } else {
+                nix_feed(&id, feed)
+            });
         }
     }
-    links
+    out
 }
 
 /// Each feed found with the id it gets.
-fn discovered_ids(feeds: &[Discovered]) -> Vec<(String, &Discovered)> {
+fn discovered_ids(feeds: &[FoundFeed]) -> Vec<(String, &FoundFeed)> {
     let mut ids = HashSet::new();
     let mut named = Vec::new();
     for feed in feeds {
@@ -729,7 +695,7 @@ fn discovered_ids(feeds: &[Discovered]) -> Vec<(String, &Discovered)> {
     named
 }
 
-fn discovered_to_toml(feeds: &[Discovered]) -> String {
+fn discovered_to_toml(feeds: &[FoundFeed]) -> String {
     let mut out = String::from("# Found by `pressboxctl discover`. Add to pressbox.toml:\n");
     for (id, feed) in discovered_ids(feeds) {
         out.push_str(&format!("\n# {}\n", feed.format));
@@ -738,21 +704,26 @@ fn discovered_to_toml(feeds: &[Discovered]) -> String {
     out
 }
 
-fn discovered_to_nix(feeds: &[Discovered]) -> String {
+fn discovered_to_nix(feeds: &[FoundFeed]) -> String {
     let mut out =
         String::from("# Found by `pressboxctl discover`. Add to services.pressbox.feeds:\n");
     for (id, feed) in discovered_ids(feeds) {
-        out.push_str(&format!(
-            "# {}\n{} = {{\n  url = {};\n",
-            feed.format,
-            nix_attr(&id),
-            nix_string(&feed.url)
-        ));
-        if let Some(title) = &feed.title {
-            out.push_str(&format!("  title = {};\n", nix_string(title)));
-        }
-        out.push_str("};\n");
+        out.push_str(&format!("# {}\n{}", feed.format, nix_feed(&id, feed)));
     }
+    out
+}
+
+/// A feed as an attribute for `services.pressbox.feeds`.
+fn nix_feed(id: &str, feed: &FoundFeed) -> String {
+    let mut out = format!(
+        "{} = {{\n  url = {};\n",
+        nix_attr(id),
+        nix_string(&feed.url)
+    );
+    if let Some(title) = &feed.title {
+        out.push_str(&format!("  title = {};\n", nix_string(title)));
+    }
+    out.push_str("};\n");
     out
 }
 
@@ -864,7 +835,7 @@ mod tests {
             vec![
                 (
                     200,
-                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1,"moved_feeds":[{"url":"http://a.example/rss","moved_to":"https://a.example/feed"}],"gone_feeds":["https://b.example/"]}"#,
+                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1,"pushed_feeds":4,"moved_feeds":[{"url":"http://a.example/rss","moved_to":"https://a.example/feed"}],"gone_feeds":["https://b.example/"]}"#,
                 ),
                 (
                     200,
@@ -880,6 +851,7 @@ mod tests {
         assert_eq!(
             status,
             "feeds:            12 (2 failing)\n\
+             pushed feeds:     4 (their hubs say when they change)\n\
              archived feeds:   1 (removed, kept for starred items)\n\
              items:            3400\n\
              users:            2\n\
@@ -1040,11 +1012,10 @@ mod tests {
         for line in ["odd-example = {", "blog = {", "blog-2 = {", "blog-3 = {"] {
             assert!(nix.contains(line), "{line} in {nix}");
         }
-        assert!(feed_links("<link>", "not a url").is_empty());
-        let untitled = Discovered {
+        let untitled = FoundFeed {
             url: "https://www.example.org/feed".into(),
             title: Some("???".into()),
-            format: "RSS",
+            format: "RSS".into(),
         };
         assert!(discovered_to_nix(&[untitled]).contains("example-org = {"));
     }
@@ -1226,6 +1197,44 @@ mod tests {
     }
 
     #[test]
+    fn prints_feed_requests() {
+        let body = r#"[
+            {"id":3,"user":"anna","url":"https://example.org/","requested":0,"feeds":[
+                {"url":"https://example.org/rss","title":"Example","format":"RSS"},
+                {"url":"https://example.org/atom","title":"Example","format":"Atom"}]},
+            {"id":5,"user":"chris","url":"https://two.example/","requested":0,"feeds":[
+                {"url":"https://two.example/feed","title":"Two ${x}","format":"RSS"}]}]"#;
+        let socket = FakeSocket::new(
+            "requests",
+            vec![(200, body), (200, body), (200, "[]"), (204, "")],
+        );
+        let nix = socket.run(&["requests"]).unwrap();
+        assert!(nix.contains("\n# Request 3, from anna, "), "{nix}");
+        assert!(nix.contains("more than one feed"), "{nix}");
+        assert!(
+            nix.contains("# Atom\nexample-2 = {\n  url = \"https://example.org/atom\";"),
+            "{nix}"
+        );
+        let last = &nix[nix.find("# Request 5").unwrap()..];
+        assert!(
+            last.contains("https://two.example/\n# RSS\ntwo-x = {\n"),
+            "{last}"
+        );
+        assert!(last.contains(r#"title = "Two \${x}";"#), "{last}");
+
+        let toml = socket.run(&["requests", "--toml"]).unwrap();
+        let table: toml::Table = toml.parse().unwrap();
+        assert_eq!(table["feeds"].as_table().unwrap().len(), 3);
+
+        assert_eq!(socket.run(&["requests"]).unwrap(), "no feed requests\n");
+        let dismissed = socket.run(&["dismiss", "3"]).unwrap();
+        assert_eq!(dismissed, "dismissed request 3\n");
+        let lines: Vec<String> = (0..4).map(|_| socket.request().0).collect();
+        assert_eq!(lines[0], "GET /admin/feed-requests HTTP/1.1");
+        assert_eq!(lines[3], "DELETE /admin/feed-requests/3 HTTP/1.1");
+    }
+
+    #[test]
     fn rejects_bad_opml() {
         assert!(opml_to_nix("<opml><body></body></opml>").is_err());
         assert!(opml_to_nix("not xml").is_err());
@@ -1254,43 +1263,18 @@ mod tests {
     }
 
     #[test]
-    fn finds_announced_feeds() {
-        let html = r#"<html><head>
-            <link rel="stylesheet" href="/style.css">
-            <link rel="alternate" type="application/rss+xml" title="Posts" href="/posts.rss">
-            <link rel="Alternate" type="application/atom+xml" href="https://cdn.example.org/atom.xml">
-            <link rel="alternate" type="text/html" hreflang="de" href="/de/">
-            <link rel="alternate" type="application/feed+json" href="feed.json">
-            <link rel="alternate" type="application/rss+xml" href="/posts.rss">
-            </head><body><a href="/other.rss">not announced</a></body></html>"#;
-        assert_eq!(
-            feed_links(html, "https://example.org/blog/post"),
-            [
-                "https://example.org/posts.rss",
-                "https://cdn.example.org/atom.xml",
-                "https://example.org/blog/feed.json",
-            ]
-        );
-        let with_base = r#"<base href="https://other.example/x/"><link rel="alternate" type="application/rss+xml" href="rss">"#;
-        assert_eq!(
-            feed_links(with_base, "https://example.org/"),
-            ["https://other.example/x/rss"]
-        );
-    }
-
-    #[test]
     fn recognizes_feeds_and_prints_nix() {
         let rss = br#"<rss version="2.0"><channel><title> Example "Blog" </title></channel></rss>"#;
         let atom =
             br#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Example Blog</title></feed>"#;
         assert_eq!(
-            as_feed("https://example.org/", b"<html><body>hi</body></html>"),
+            discover::as_feed("https://example.org/", b"<html><body>hi</body></html>"),
             None
         );
         let feeds = [
-            as_feed("https://example.org/rss", rss).unwrap(),
-            as_feed("https://example.org/atom", atom).unwrap(),
-            as_feed(
+            discover::as_feed("https://example.org/rss", rss).unwrap(),
+            discover::as_feed("https://example.org/atom", atom).unwrap(),
+            discover::as_feed(
                 "https://www.example.org/notitle",
                 br#"{"version":"https://jsonfeed.org/version/1.1","title":"","items":[]}"#,
             )

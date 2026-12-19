@@ -24,14 +24,19 @@ seconds.
 | GET | `/api/v1/devices` | | `[{name, user, created, last_seen}]`; everyone's for admins |
 | DELETE | `/api/v1/devices/{name}` | | 204; 404 if it isn't yours, unless admin |
 | GET | `/api/v1/feeds` | | `[Feed]` |
+| GET | `/api/v1/feed-requests` | | `[{id, user, url, feeds, requested}]`; everyone's for admins |
+| POST | `/api/v1/feed-requests` | `{"url": str}` | 201 with the request; 400 if no feed is there, 409 if followed |
+| DELETE | `/api/v1/feed-requests/{id}` | | 204; 404 if it isn't yours, unless admin |
 | GET | `/api/v1/items` | `feed`, `tag`, `unread`, `starred`, `media`, `in_progress`, `q`, `limit`, `cursor` | `{items, next_cursor}` |
 | GET | `/api/v1/changes` | `since`, `limit` | `{items, removed, queue?, next, more, reset}` |
+| GET | `/api/v1/events` | | server-sent `change` events: `{items, queue, unread, unread_episodes}` |
 | GET | `/api/v1/items/{id}` | | `Item` with `content` |
 | PUT | `/api/v1/items/{id}/read` | `{"value": bool}`, optional `at` | 204 |
 | PUT | `/api/v1/items/{id}/starred` | `{"value": bool}`, optional `at` | 204 |
 | PUT | `/api/v1/items/{id}/position` | `{"position": seconds}`, optional `at` | 204 |
 | GET | `/api/v1/items/{id}/chapters` | | `{chapters: [Chapter]}`; 404 if none; 502 if unreachable or unreadable |
 | GET | `/api/v1/items/{id}/transcript` | | `{segments: [Segment]}`; 404 if none; 502 if unreachable or unreadable |
+| GET | `/api/v1/images/{id}` | `size`: 200 or 600 | the artwork, a JPEG or PNG; 404 if unknown; 502 if unreachable or unreadable |
 | GET | `/api/v1/queue` | | `{items}` |
 | PUT | `/api/v1/queue` | `{"ids": [id]}`, optional `at` | `{items}`; 400 over 500 |
 | POST | `/api/v1/feeds/{id}/read-all` | | `{"updated": n}` |
@@ -113,6 +118,52 @@ have their own time, and on a tie the later write wins. Without `at` a change is
 made now, and an `at` in the future counts as now. For the queue, `at` is when
 the list was made: episodes marked read since are left out, and the answer is the
 queue as it then is.
+
+### Events
+
+`GET /api/v1/events` stays open and says when something changes, as server-sent
+events, so a client doesn't have to poll:
+
+```
+event: change
+data: {"items":true,"queue":false,"unread":12,"unread_episodes":3}
+```
+
+The first comes right away. After that there is one each time something changes
+for the user, with changes made close together in one. `items` means items are
+new, updated or gone, or their read, starred or position changed, and `queue`
+that Up Next did. `GET /api/v1/changes` says what exactly, which also covers the
+time a client wasn't connected. For an unread count alone, the event is enough.
+
+The connection ends when the server stops or the device is signed out (within a
+minute). Clients connect again after a short wait. Lines starting with `:` are
+only there to keep it open. A reverse proxy must not buffer it: nginx is told so
+by the response, and Caddy and `tailscale serve` don't.
+
+### Feed requests
+
+Feeds are declared in the server's configuration, so an app can't add one, but it
+can ask. `POST /api/v1/feed-requests` takes the address of a feed or of a site
+that has one (`example.org` will do), looks for its feeds the way
+`pressboxctl discover` does, and answers with the request: `feeds` has each one
+found as `{url, title?, format}`. That can take up to 45 seconds. Only public
+addresses are looked at, unless `fetchPrivateAddresses` is on.
+
+A request goes away by itself once the user follows one of its feeds. Until then
+they can take it back with `DELETE`, and an admin can turn it down the same way.
+Each user can have 20 waiting (429 after that).
+
+### Artwork
+
+A feed's `image` and an episode's `media.image` are where their podcast hosts
+them, often several megabytes each. Beside each is an `image_id`, for
+`GET /api/v1/images/{id}`, which answers with the same artwork scaled down to at
+most 600 pixels, or 200 with `size=200`. The server fetches it once and keeps it
+for a month, so clients neither download the originals nor contact their hosts.
+It needs the token like any other route, and has an `ETag`.
+
+It reads GIF, JPEG, PNG and WebP. For anything else, or when the host can't be
+reached, it is a 502, and a client can fall back to the original URL.
 
 ### Podcasts
 

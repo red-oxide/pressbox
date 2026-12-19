@@ -48,6 +48,9 @@ pub struct Feed {
     /// The feed's artwork (`itunes:image`, the RSS `<image>`, Atom's logo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The id of `image` for `GET /api/v1/images/{id}`, which has it resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     /// `podcast:medium`: `podcast`, `music`, `video`, `audiobook`, ...
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub medium: Option<String>,
@@ -102,6 +105,9 @@ pub struct Media {
     /// The episode's artwork, if it has its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The id of `image` for `GET /api/v1/images/{id}`, which has it resized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +387,21 @@ pub struct Changes {
     pub reset: bool,
 }
 
+/// The data of each `change` event of `GET /api/v1/events`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ChangeEvent {
+    /// Items are new, updated or gone, or their read, starred or position
+    /// changed. `GET /api/v1/changes` says which.
+    pub items: bool,
+    /// Up Next changed.
+    pub queue: bool,
+    /// The user's unread items now, in all their feeds.
+    pub unread: u32,
+    /// How many of those are podcast episodes.
+    pub unread_episodes: u32,
+}
+
 /// Body for `POST /api/v1/pair`: a client asking to be paired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -439,6 +460,42 @@ pub struct Device {
     pub user: String,
     pub created: i64,
     pub last_seen: Option<i64>,
+}
+
+/// Body for `POST /api/v1/feed-requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NewFeedRequest {
+    /// The address of a feed, or of a site that has one.
+    pub url: String,
+}
+
+/// A feed someone would like to follow. Feeds are declared in the server's
+/// configuration, so an app can only ask whoever keeps it. The request goes
+/// away once the user follows the feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FeedRequest {
+    pub id: i64,
+    /// Who asked.
+    pub user: String,
+    /// The address they gave.
+    pub url: String,
+    /// The feeds found there. Never empty; a site may offer several.
+    pub feeds: Vec<FoundFeed>,
+    /// When they asked (Unix seconds).
+    pub requested: i64,
+}
+
+/// A feed found at an address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FoundFeed {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `RSS`, `Atom` or `JSON Feed`.
+    pub format: String,
 }
 
 /// Optional body for approving a pairing. Only admins may name another
@@ -549,6 +606,9 @@ pub struct Status {
     pub users: u32,
     pub devices: u32,
     pub pending_pairings: u32,
+    /// Feeds whose hub says when they change (WebSub).
+    #[serde(default)]
+    pub pushed_feeds: u32,
     /// Feeds whose server says they moved for good.
     #[serde(default)]
     pub moved_feeds: Vec<MovedFeed>,

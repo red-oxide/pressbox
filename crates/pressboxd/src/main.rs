@@ -17,13 +17,17 @@ mod admin;
 mod api;
 mod config;
 mod db;
+mod discover;
+mod events;
 mod fetch;
+mod images;
 mod media;
 mod openapi;
 mod pairing;
 mod parse;
 mod sanitize;
 mod systemd;
+mod websub;
 
 use config::Config;
 use db::Db;
@@ -39,6 +43,10 @@ struct Args {
     #[arg(long)]
     check: bool,
 }
+
+/// How long a chapters, transcript or artwork file that couldn't be fetched or
+/// read is not tried again, however often it is asked for.
+const MEDIA_FILE_RETRY: i64 = 15 * 60;
 
 /// Read-only connections in the pool; reads are short, so a few suffice.
 const READERS: usize = 4;
@@ -71,14 +79,24 @@ pub struct AppState {
     /// Limits article fetching across feeds, apart from feed polling.
     article_slots: Semaphore,
     backup_dir: PathBuf,
+    /// Where hubs can call, without a trailing slash; see [`websub`].
+    public_url: Option<String>,
     /// Trust `X-Forwarded-For` from a reverse proxy for client addresses.
     behind_proxy: bool,
-    /// Chapters and transcript URLs that couldn't be fetched or read, and
+    /// Where artwork is kept; see [`images`].
+    cache_dir: PathBuf,
+    /// Limits how many images are resized at once.
+    artwork_slots: Semaphore,
+    /// Chapters, transcript and artwork URLs that couldn't be fetched or read, and
     /// when, so asking again doesn't fetch them again straight away.
     media_failures: Mutex<HashMap<String, i64>>,
-    /// A lock for each chapters or transcript URL being fetched, so requests
-    /// for the same file share one fetch. Gone once nobody holds it.
+    /// A lock for each chapters, transcript or artwork URL being fetched, so
+    /// requests for the same file share one fetch. Gone once nobody holds it.
     media_fetches: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Tells clients connected to `GET /api/v1/events` about changes.
+    events: events::Events,
+    /// Limits looking for the feeds people ask for, which can take a while.
+    request_slots: Semaphore,
 }
 
 impl AppState {
@@ -99,9 +117,14 @@ impl AppState {
             articles_running: Mutex::default(),
             article_slots: Semaphore::const_new(fetch::ARTICLE_TASKS),
             backup_dir: PathBuf::from("backups"),
+            public_url: None,
             behind_proxy: false,
+            cache_dir: PathBuf::from("cache"),
+            artwork_slots: Semaphore::const_new(2),
             media_failures: Mutex::default(),
             media_fetches: Mutex::default(),
+            events: events::Events::default(),
+            request_slots: Semaphore::const_new(2),
         })
     }
 
@@ -114,8 +137,30 @@ impl AppState {
         self.refresh.notify_one();
     }
 
-    /// The lock to hold while fetching the chapters or transcript file at
-    /// `url`.
+    /// Whether the file at `url` couldn't be had a moment ago. It then isn't
+    /// tried again for a while, so asking over and over can't have pressboxd
+    /// hammer a server a feed points at.
+    pub fn failed_lately(&self, url: &str) -> bool {
+        self.lately_failed().contains_key(url)
+    }
+
+    /// Remembers that the file at `url` couldn't be had.
+    pub fn record_failure(&self, url: String) {
+        self.lately_failed().insert(url, fetch::now());
+    }
+
+    fn lately_failed(&self) -> MutexGuard<'_, HashMap<String, i64>> {
+        let mut failures = self
+            .media_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = fetch::now();
+        failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
+        failures
+    }
+
+    /// The lock to hold while fetching the chapters, transcript or artwork
+    /// file at `url`.
     pub fn media_fetch(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut fetches = self
             .media_fetches
@@ -185,7 +230,22 @@ impl AppState {
         F: FnOnce(&mut Db) -> Result<T> + Send + 'static,
     {
         let state = self.clone();
-        tokio::task::spawn_blocking(move || f(&mut state.db())).await?
+        tokio::task::spawn_blocking(move || {
+            let mut db = state.db();
+            let result = f(&mut db);
+            state.announce(&db);
+            result
+        })
+        .await?
+    }
+
+    /// Lets connected clients know of any changes a write made. Called after
+    /// every write, with the connection still held.
+    pub fn announce(&self, db: &Db) {
+        match db.latest_change() {
+            Ok(seq) => self.events.publish(seq),
+            Err(e) => tracing::warn!("reading the latest change: {e:#}"),
+        }
     }
 }
 
@@ -260,7 +320,9 @@ impl Server {
         let mut state = AppState::new(db, config.token()?, config.max_items_per_feed)?
             .with_readers(&config.database, READERS)?;
         state.backup_dir = config.backup_dir();
+        state.cache_dir = config.cache_dir();
         state.behind_proxy = config.behind_proxy;
+        state.public_url = config.public_url();
         state.token_user.clone_from(&config.token_user);
         state.pairing = config.pairing;
         if config.fetch_private_addresses {
@@ -315,9 +377,16 @@ impl Server {
         let backups = self
             .backup
             .map(|config| tokio::spawn(admin::scheduled_backups(state.clone(), config)));
+        let tidying = tokio::spawn(images::tidy(state.cache_dir.clone()));
         let control = axum::serve(self.control, admin::router(state.clone()));
         let control = tokio::spawn(control.into_future());
 
+        // Connections waiting for events would otherwise keep it from ending.
+        let closing = state.clone();
+        let shutdown = async move {
+            shutdown.await;
+            closing.events.close();
+        };
         let api = api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
         let served = axum::serve(self.listener, api)
             .with_graceful_shutdown(shutdown)
@@ -326,6 +395,7 @@ impl Server {
         if let Some(backups) = backups {
             backups.abort();
         }
+        tidying.abort();
         control.abort();
         let _ = std::fs::remove_file(&self.control_path);
         Ok(served?)
@@ -356,6 +426,7 @@ async fn schedule(state: Arc<AppState>, default_interval: u64) {
             unrecorded = stats.unrecorded > 0;
             last = Some((stats, jiff::ZonedDateTime::now()));
         }
+        websub::subscribe(state.clone()).await;
         if let Ok(counts) = state.read(|db| db.counts()).await {
             systemd::status(&status_line(&counts, last.as_ref()));
         }
@@ -510,8 +581,22 @@ mod tests {
                 let error = Server::start(&taken, None).await.err().unwrap();
                 assert!(format!("{error}").starts_with("binding"), "{error}");
 
+                // Waits for changes until the server stops.
+                let mut events = http
+                    .get(format!("{base}/api/v1/events"))
+                    .bearer_auth("static-secret")
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(events.headers()["content-type"], "text/event-stream");
+                let first = events.chunk().await.unwrap().unwrap();
+                let first = String::from_utf8_lossy(&first).into_owned();
+                assert!(first.starts_with("event: change\ndata: {"), "{first}");
+
                 stop.send(()).unwrap();
-                running.await.unwrap().unwrap();
+                let stopped = tokio::time::timeout(Duration::from_secs(5), running);
+                stopped.await.expect("it stops").unwrap().unwrap();
+                assert_eq!(events.chunk().await.unwrap(), None);
                 assert!(!control.exists(), "the control socket is removed");
                 assert!(
                     http.get(format!("{base}/health")).send().await.is_err(),

@@ -31,6 +31,9 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/pressbox
 RuntimeDirectory=pressbox
 RuntimeDirectoryMode=0700
+# Resized artwork.
+CacheDirectory=pressbox
+CacheDirectoryMode=0700
 UMask=0077
 
 CapabilityBoundingSet=
