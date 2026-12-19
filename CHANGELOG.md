@@ -65,6 +65,10 @@ own releases.
   `DELETE /api/v1/devices/{name}` signs a device out: their own, or anyone's for
   admins. Only `pressboxctl` could before.
 
+- `pressboxctl status` lists feeds whose server says they moved for good, with the
+  address to change them to, and feeds that are gone (HTTP 410), which are now
+  only tried once a day. The API has the new address as a feed's `moved_to`.
+
 - `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
   `pressbox.toml`, and the OPML commands read standard input with `-`.
 

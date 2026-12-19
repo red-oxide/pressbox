@@ -263,7 +263,7 @@ impl Server {
         state.token_user.clone_from(&config.token_user);
         state.pairing = config.pairing;
         if config.fetch_private_addresses {
-            state.links = fetch::Links::unrestricted(state.http.clone());
+            state.links = fetch::Links::anywhere()?;
         }
         state.max_age_days = config.max_age_days;
         let state = Arc::new(state);

@@ -36,6 +36,11 @@ pub struct Feed {
     pub last_fetched: Option<i64>,
     /// The error from the last fetch, if it failed.
     pub last_error: Option<String>,
+    /// Where the feed has moved for good, if its server says so (a 301 or 308
+    /// redirect). It is still fetched, through the redirect; the `url` in the
+    /// configuration should be changed to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
     /// The feed was removed from the configuration but is kept because it
     /// has starred items. It is no longer fetched.
     #[serde(default)]
@@ -544,4 +549,20 @@ pub struct Status {
     pub users: u32,
     pub devices: u32,
     pub pending_pairings: u32,
+    /// Feeds whose server says they moved for good.
+    #[serde(default)]
+    pub moved_feeds: Vec<MovedFeed>,
+    /// The URLs of feeds whose server says they are gone for good (HTTP 410).
+    #[serde(default)]
+    pub gone_feeds: Vec<String>,
+}
+
+/// A feed that answers with a permanent redirect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MovedFeed {
+    /// The URL in the configuration.
+    pub url: String,
+    /// The one to change it to.
+    pub moved_to: String,
 }

@@ -1692,6 +1692,13 @@
             ],
             "description": "`podcast:medium`: `podcast`, `music`, `video`, `audiobook`, ..."
           },
+          "moved_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the feed has moved for good, if its server says so (a 301 or 308\nredirect). It is still fetched, through the redirect; the `url` in the\nconfiguration should be changed to this."
+          },
           "site_url": {
             "type": [
               "string",

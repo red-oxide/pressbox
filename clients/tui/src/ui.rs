@@ -373,6 +373,7 @@ mod tests {
             total: unread,
             last_fetched: None,
             last_error: None,
+            moved_to: None,
             archived: false,
             image: None,
             medium: None,

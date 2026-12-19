@@ -128,6 +128,13 @@ never shorten it below the interval. A failing feed backs off: the delay doubles
 with each failure, up to a day, and `Retry-After` on a 429 or 503 is honored.
 `pressboxctl status` and the clients show failing feeds.
 
+When a server says a feed has moved for good (a 301 or 308 redirect), pressbox
+keeps fetching it through the redirect, and `pressboxctl status` lists the new
+address so you can change the feed's `url`. A changed `url` is a new feed to
+pressbox: starred items are kept, but the rest are fetched again and start
+unread. A feed that is gone for good (410) is listed too, and is only tried once
+a day.
+
 Feed HTML is cleaned when it is stored: scripts, styles, iframes, forms and
 event handlers are dropped, links get `rel="noopener noreferrer"`, relative URLs
 are made absolute, and tracking pixels (1×1 images and known tracker hosts) are

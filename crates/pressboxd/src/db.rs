@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, UserInfo};
+use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo};
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
 use crate::{config::Config, sanitize};
@@ -288,6 +288,12 @@ const MIGRATIONS: &[&str] = &[
         DELETE FROM changes WHERE user_id = old.id;
     END;
     ",
+    // 13: where a feed says it moved for good, and whether it says it is gone,
+    // for whoever keeps the configuration.
+    r"
+    ALTER TABLE sources ADD COLUMN moved_to TEXT;
+    ALTER TABLE sources ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -345,6 +351,10 @@ pub struct FetchResult {
     /// The server answered 304: the feed is as last read, so its artwork and
     /// medium stay as stored rather than being cleared.
     pub not_modified: bool,
+    /// Where a permanent redirect led.
+    pub moved_to: Option<String>,
+    /// The server answered 410: the feed is gone for good.
+    pub gone: bool,
     /// When to fetch next (Unix seconds).
     pub next_fetch: i64,
     pub fail_count: u32,
@@ -857,9 +867,17 @@ impl Db {
         if result.error.is_some() {
             self.conn.execute(
                 "UPDATE sources SET last_fetched = ?2, last_error = ?3, next_fetch = ?4,
-                    fail_count = ?5
+                    fail_count = ?5, moved_to = COALESCE(?6, moved_to), gone = ?7
                  WHERE url = ?1",
-                params![url, now, result.error, result.next_fetch, result.fail_count],
+                params![
+                    url,
+                    now,
+                    result.error,
+                    result.next_fetch,
+                    result.fail_count,
+                    result.moved_to,
+                    result.gone,
+                ],
             )?;
         } else {
             self.conn.execute(
@@ -868,7 +886,8 @@ impl Db {
                     title = COALESCE(?5, title), site_url = COALESCE(?6, site_url),
                     next_fetch = ?7, fail_count = 0,
                     image = CASE WHEN ?10 THEN image ELSE ?8 END,
-                    medium = CASE WHEN ?10 THEN medium ELSE ?9 END
+                    medium = CASE WHEN ?10 THEN medium ELSE ?9 END,
+                    moved_to = ?11, gone = 0
                  WHERE url = ?1",
                 params![
                     url,
@@ -881,6 +900,7 @@ impl Db {
                     result.image,
                     result.medium,
                     result.not_modified,
+                    result.moved_to,
                 ],
             )?;
         }
@@ -1071,7 +1091,8 @@ impl Db {
                     s.tags, COUNT(i.id) - COALESCE(SUM(st.read), 0), COUNT(i.id),
                     src.last_fetched, CASE WHEN s.archived = 0 THEN src.last_error END,
                     s.archived, src.image, src.medium, COUNT(i.media),
-                    COUNT(i.media) - COALESCE(SUM(CASE WHEN i.media IS NOT NULL THEN st.read END), 0)
+                    COUNT(i.media) - COALESCE(SUM(CASE WHEN i.media IS NOT NULL THEN st.read END), 0),
+                    CASE WHEN s.archived = 0 THEN src.moved_to END
              FROM subscriptions s
              JOIN sources src ON src.url = s.source
              LEFT JOIN items i ON i.source = s.source
@@ -1097,6 +1118,7 @@ impl Db {
                 medium: r.get(11)?,
                 episodes: r.get(12)?,
                 unread_episodes: r.get(13)?,
+                moved_to: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1409,6 +1431,29 @@ impl Db {
                 })
             },
         )?)
+    }
+
+    /// The feeds whose servers say they moved for good, and the URLs of those
+    /// that are gone.
+    pub fn moved_and_gone(&self) -> Result<(Vec<MovedFeed>, Vec<String>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, moved_to, gone FROM sources
+             WHERE (moved_to IS NOT NULL OR gone = 1)
+               AND url IN (SELECT source FROM subscriptions WHERE archived = 0)
+             ORDER BY url",
+        )?;
+        let (mut moved, mut gone) = (Vec::new(), Vec::new());
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let url: String = row.get(0)?;
+            if row.get(2)? {
+                gone.push(url);
+            } else {
+                let moved_to = row.get(1)?;
+                moved.push(MovedFeed { url, moved_to });
+            }
+        }
+        Ok((moved, gone))
     }
 
     pub fn users(&self) -> Result<Vec<UserInfo>> {
