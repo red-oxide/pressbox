@@ -57,8 +57,9 @@ same wrappers as importable modules.
 `PRESSBOX_SERVER` / `PRESSBOX_TOKEN_FILE` environment variables override
 `client.json` (pressbox-iced reads the same variables).
 `pressbox pair [--name NAME]` pairs this machine;
-`pressbox approve [CODE] [--user U]` approves (or lists) other devices'
-requests, and `pressbox whoami` shows the signed-in user and device.
+`pressbox approve [CODE] [--user U]` approves other devices' requests (or,
+without a code, lists them for admins), and `pressbox whoami` shows the
+signed-in user and device.
 
 | Key | Action |
 | --------------------- | --------------------------------------------- |

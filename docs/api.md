@@ -34,7 +34,7 @@ seconds.
 | POST | `/api/v1/feeds/{id}/read-all` | | `{"updated": n}` |
 | POST | `/api/v1/items/read-all` | the list's filters, optional `from` item id | `{"updated": n}` |
 | POST | `/api/v1/refresh` | | 202 |
-| GET | `/api/v1/pairings` | | `[{code, name, requested}]` |
+| GET | `/api/v1/pairings` | | `[{code, name, requested}]`; 403 unless admin |
 | POST | `/api/v1/pairings/{code}/approve` | optional `{"user": str}` (admins only) | `{name, user}` |
 | DELETE | `/api/v1/pairings/{code}` | | 204; 403 unless admin |
 

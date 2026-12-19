@@ -59,6 +59,12 @@ own releases.
   says why: not public, one of the machine's own addresses, or unchecked
   because those couldn't be listed.
 
+### Clients
+
+- The desktop and terminal clients show the server's own error message, such as
+  "pairing is turned off on this server", instead of only the HTTP status. When
+  pairing is off, they point to `pressboxctl add-device`.
+
 ### Desktop client
 
 - `PRESSBOX_SERVER` and `PRESSBOX_TOKEN_FILE` override `client.json`, as they
@@ -103,6 +109,12 @@ own releases.
 - Pairing: the per-client limit on waiting requests counts an IPv6 /64 as one
   client, as a single machine usually has a whole /64 and could otherwise take
   every slot and keep anyone else from pairing.
+
+- Pairing: only admins can list the waiting requests
+  (`GET /api/v1/pairings`, and `pressbox approve` without a code); anyone else
+  gets a 403. The list has each request's code, so one user could approve
+  another's new device into their own account. Approving a code you know works
+  as before.
 
 - Pairing: only admins can deny a waiting request, so one user can't turn away
   another's new devices.

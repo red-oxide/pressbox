@@ -7,9 +7,9 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, Feed, Flag, Item, ItemPage, ItemQuery, MarkRead, Me,
-    PairApproved, PairRequest, PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript,
-    Updated, Version,
+    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery,
+    MarkRead, Me, PairApproved, PairRequest, PairStart, PendingPairing, Position, Queue,
+    QueueOrder, Transcript, Updated, Version,
 };
 use serde::Deserialize;
 
@@ -203,7 +203,14 @@ impl Client {
             .json(&PairRequest {
                 name: name.to_owned(),
             });
-        Ok(Self::send(req)?.json()?)
+        let resp = req.send()?;
+        if resp.status() == reqwest::StatusCode::FORBIDDEN {
+            bail!(
+                "{}; an admin can add this device with `pressboxctl add-device`",
+                failure(resp)
+            );
+        }
+        Ok(Self::send_checked(resp)?.json()?)
     }
 
     /// `Some` once approved, `None` while still waiting.
@@ -215,7 +222,7 @@ impl Client {
             reqwest::StatusCode::OK => Ok(Some(resp.json()?)),
             reqwest::StatusCode::ACCEPTED => Ok(None),
             reqwest::StatusCode::NOT_FOUND => bail!("the request was denied or expired"),
-            status => bail!("server returned {status}"),
+            _ => bail!(failure(resp)),
         }
     }
 
@@ -254,8 +261,18 @@ impl Client {
         match resp.status() {
             s if s.is_success() => Ok(resp),
             reqwest::StatusCode::UNAUTHORIZED => bail!("the server rejected the token (401)"),
-            s => bail!("server returned {s}"),
+            _ => bail!(failure(resp)),
         }
+    }
+}
+
+/// Why the server refused: the message it sent, or the status if it sent none
+/// (a proxy's error page, say).
+fn failure(resp: reqwest::blocking::Response) -> String {
+    let status = resp.status();
+    match resp.json::<ErrorResponse>() {
+        Ok(e) if !e.error.is_empty() => e.error,
+        _ => format!("server returned {status}"),
     }
 }
 
@@ -329,6 +346,40 @@ mod tests {
         assert_eq!(
             (approved.name.as_str(), approved.user.as_str()),
             ("phone", "chris")
+        );
+    }
+
+    #[test]
+    fn the_servers_message_is_shown() {
+        let (base, _requests) = server(vec![
+            (
+                403,
+                r#"{"error":"only admins can list pairings; approve a device by its code"}"#,
+            ),
+            (502, "<html>Bad gateway</html>"),
+            (500, r#"{"error":""}"#),
+            (429, r#"{"error":"too many pending pairings"}"#),
+            (403, r#"{"error":"pairing is turned off on this server"}"#),
+            (500, r#"{"error":"internal error"}"#),
+        ]);
+        let client = Client::new(&base, Some("tok".into())).unwrap();
+        assert_eq!(
+            client.pairings().unwrap_err().to_string(),
+            "only admins can list pairings; approve a device by its code"
+        );
+        let refresh = || client.refresh().unwrap_err().to_string();
+        assert_eq!(refresh(), "server returned 502 Bad Gateway");
+        assert_eq!(refresh(), "server returned 500 Internal Server Error");
+        let pair = || client.pair_start("laptop").unwrap_err().to_string();
+        assert_eq!(pair(), "too many pending pairings");
+        assert_eq!(
+            pair(),
+            "pairing is turned off on this server; \
+             an admin can add this device with `pressboxctl add-device`"
+        );
+        assert_eq!(
+            client.pair_poll("p").unwrap_err().to_string(),
+            "internal error"
         );
     }
 
