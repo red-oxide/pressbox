@@ -74,6 +74,8 @@ signed-in user and device.
 | `M` | Mark the selected item and all below it read |
 | `u` | Cycle unread / all / read items |
 | `r` / `R` | Reload from server / ask server to refetch |
+| `D` | Devices signed in, and signing them out |
+| `F` | Ask for a feed, and the ones asked for |
 | `p` | Play the episode (or pause / resume it) |
 | `V` | Play the episode's video |
 | `x` | Stop playing (saves where you were) |
@@ -85,6 +87,18 @@ signed-in user and device.
 | `n` | Play the episode next (first in Up Next) |
 | `J` / `K` | Move the episode down / up (in Up Next) |
 | `q` | Quit |
+
+The list follows the server: new items, and what you read, star or queue on
+another device, show up within a second or so. An item read elsewhere stays in an
+unread list until you reload it, so nothing moves under you.
+With a pressboxd older than 26.1.0 the lists are loaded again every minute
+instead.
+
+`D` lists the devices signed in as you (everyone's, for an admin); `d` signs the
+selected one out, after asking. `F` asks for a feed by its address or its site's.
+Feeds are declared on the server, so the request waits there for an admin, who
+sees it with `pressboxctl requests`; `a` asks for another, and `d` takes one
+back.
 
 Podcast episodes (items with audio or video) are marked `♪` in the list, `◐`
 once started and `▶` while playing. They play in [mpv](https://mpv.io), which
@@ -113,8 +127,19 @@ On a machine that isn't paired yet it asks for the server and a device name and
 shows a code to approve, as `pressbox pair` does; it then saves the token where
 the TUI looks, and writes `client.json` only if that has no server (so a file
 Home Manager manages is left alone). The sidebar can approve another device's
-code, ask the server to refetch every feed, and sign out, which deletes the
-token.
+code, ask the server to refetch every feed, and sign out, which revokes and
+deletes the token. Its "Devices" lists the devices signed in as you (everyone's,
+for an admin) and signs them out, and "Ask for a feed" asks for one by its
+address or its site's; whoever runs the server sees it with
+`pressboxctl requests`.
+
+The list follows the server: new items, and what you read, star or queue on
+another device, show up within a second or so. An item read elsewhere stays in an
+unread list until you reload it, so nothing moves under you.
+
+Artwork comes from the server, which keeps it resized, so this client doesn't
+contact the feeds' hosts for it. Both need pressboxd 26.1.0; with an older one
+the lists are loaded again every minute, and there is no artwork.
 
 | Key | Action |
 | ------------- | ------------------------------------------- |

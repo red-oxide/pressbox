@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -235,8 +236,13 @@ fn run(args: Args) -> Result<()> {
     let mut app = App::new();
     app.player = Box::new(player::Mpv::new(config.player.as_deref().unwrap_or("mpv")));
     app.reload(&client);
+    let (updates, updated) = mpsc::channel();
+    std::thread::spawn({
+        let (client, updates) = (client.clone(), updates.clone());
+        move || follow(&client, &updates, Duration::from_secs(1))
+    });
     let result = ratatui::run(|terminal| -> Result<()> {
-        let mut reloaded = Instant::now();
+        let mut synced = Instant::now();
         let mut ticked = Instant::now();
         loop {
             // While playing, follow the player about once a second.
@@ -244,14 +250,21 @@ fn run(args: Args) -> Result<()> {
                 app.tick(&client);
                 ticked = Instant::now();
             }
-            terminal.draw(|frame| ui::draw(frame, &app))?;
-            let wait = if app.playing.is_some() { TICK } else { IDLE };
-            if !event::poll(wait)? {
-                // Idle for a minute: pick up whatever the server fetched.
-                if reloaded.elapsed() >= IDLE {
-                    app.reload(&client);
-                    reloaded = Instant::now();
+            let mut changed = false;
+            for update in updated.try_iter() {
+                match update {
+                    Update::Changed => changed = true,
+                    Update::Requested(result) => app.requested(result),
                 }
+            }
+            // Now and then without being told to, too: the server may be too
+            // old to say, or a proxy may hold its events back.
+            if changed || synced.elapsed() >= IDLE {
+                app.sync(&client);
+                synced = Instant::now();
+            }
+            terminal.draw(|frame| ui::draw(frame, &app))?;
+            if !event::poll(WAIT)? {
                 continue;
             }
             let Event::Key(key) = event::read()? else {
@@ -264,6 +277,12 @@ fn run(args: Args) -> Result<()> {
                 Action::None => {}
                 Action::Quit => return Ok(()),
                 Action::Open(url) => open(OPENER, &url, &mut app),
+                Action::RequestFeed(url) => {
+                    let (client, updates) = (client.clone(), updates.clone());
+                    std::thread::spawn(move || {
+                        updates.send(Update::Requested(client.request_feed(&url)))
+                    });
+                }
             }
         }
     });
@@ -272,10 +291,36 @@ fn run(args: Args) -> Result<()> {
     result
 }
 
-/// How often the player is followed while playing, and how long the app
-/// waits idle before reloading.
+/// How often the player is followed while playing, and how often the server is
+/// asked for changes it didn't tell of.
 const TICK: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
+/// How long to wait for a key before looking at what else happened.
+const WAIT: Duration = Duration::from_millis(500);
+
+/// What other threads tell the app.
+enum Update {
+    Changed,
+    Requested(Result<pressbox_api::FeedRequest>),
+}
+
+/// Says when something changes on the server, connecting again (after `wait`,
+/// and up to a minute while that fails) for as long as the app runs.
+fn follow(client: &Client, updates: &mpsc::Sender<Update>, wait: Duration) {
+    let mut failures = 0;
+    loop {
+        let mut heard = false;
+        let again = client.watch(|| {
+            heard = true;
+            updates.send(Update::Changed).is_ok()
+        });
+        if matches!(again, Ok(false)) {
+            return;
+        }
+        failures = if heard { 0 } else { failures + 1 };
+        std::thread::sleep((wait * (1 << failures.min(6))).min(IDLE));
+    }
+}
 
 /// What opens a link in the browser.
 const OPENER: &str = if cfg!(target_os = "macos") {
@@ -466,5 +511,20 @@ mod tests {
             output(&mut |out| approve(&client, None, None, out)),
             "no pairing requests\n"
         );
+    }
+
+    #[test]
+    fn follows_until_there_is_nothing_to_follow() {
+        let (base, _requests) = server(vec![
+            (500, "{}"),
+            (200, "event: change\ndata: {}\n\n"),
+            (404, "{}"),
+        ]);
+        let client = Client::new(&base, None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        follow(&client, &tx, Duration::from_millis(1));
+        drop(tx);
+        let updates: Vec<Update> = rx.iter().collect();
+        assert!(matches!(updates[..], [Update::Changed]));
     }
 }

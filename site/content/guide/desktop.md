@@ -88,6 +88,15 @@ Opening an item marks it read.
 | `J` / `K` | Move the episode later / earlier in Up Next |
 | `Esc` | Dismiss a message |
 
+The list follows the server: new items, and what you read, star or queue on
+another device, show up within a second or so. An item read elsewhere stays in an
+unread list until you reload it, so nothing moves under you.
+
+At the bottom of the sidebar, Devices lists where you are signed in and signs
+devices out, and Ask for a feed asks for one by its address or its site's.
+Whoever runs the server sees the request with `pressboxctl requests`, and adds
+the feed.
+
 ### Podcasts
 
 An episode's article has Play, Watch video and Transcript buttons, and its

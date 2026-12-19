@@ -6,12 +6,14 @@
 
 use iced::{
     Alignment, Element, Fill, Font, Length, Theme,
-    widget::{button, column, container, row, rule, scrollable, slider, space, text, text_input},
+    widget::{
+        button, column, container, image, row, rule, scrollable, slider, space, text, text_input,
+    },
 };
-use pressbox_api::{Chapter, Item, Media, Transcript};
+use pressbox_api::{Chapter, Device, FeedRequest, Item, Media, Transcript};
 
 use crate::{
-    app::{App, Flag, Message, Playback, QueueChange, Reader, Screen, Setup, Source},
+    app::{App, Entry, Flag, Message, Panel, Playback, QueueChange, Reader, Screen, Setup, Source},
     controls,
     theme::Colors,
 };
@@ -78,13 +80,19 @@ fn reader_view(reader: &Reader) -> Element<'_, Message> {
         rule::vertical(1),
         item_list(reader),
         rule::vertical(1),
-        article(reader),
+        match &reader.panel {
+            Some(Panel::Devices(devices)) => devices_panel(devices.as_deref(), reader),
+            Some(Panel::Requests(requests)) => requests_panel(requests.as_deref(), reader),
+            None => article(reader),
+        },
     ]
     .height(Fill);
 
     let mut page = column![body];
     if let Some(playback) = &reader.playback {
-        page = page.push(rule::horizontal(1)).push(player_bar(playback));
+        page = page
+            .push(rule::horizontal(1))
+            .push(player_bar(playback, reader));
     }
     if let Some(banner) = banner(reader) {
         page = page.push(rule::horizontal(1)).push(banner);
@@ -179,6 +187,14 @@ fn sidebar(reader: &Reader) -> Element<'_, Message> {
         ]
         .spacing(6),
         text(identity(reader)).size(12).style(muted),
+        row![
+            button(text("Devices").size(13))
+                .style(button::text)
+                .on_press(Message::OpenDevices),
+            button(text("Ask for a feed").size(13))
+                .style(button::text)
+                .on_press(Message::OpenRequests),
+        ],
         row![
             button(text("Refresh").size(13))
                 .style(button::text)
@@ -323,12 +339,155 @@ fn item_row<'a>(item: &'a Item, reader: &'a Reader) -> Element<'a, Message> {
     if item.starred {
         top = top.push(text("★").size(14).style(star));
     }
-    button(column![top, text(meta.join(" · ")).size(12).style(muted)].spacing(2))
+    let words = column![top, text(meta.join(" · ")).size(12).style(muted)].spacing(2);
+    let mut content = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(id) = reader.image_id(item) {
+        content = content.push(picture(reader, id, 40.0));
+    }
+    button(content.push(words.width(Fill)))
         .width(Fill)
         .padding([8, 10])
         .style(move |theme, status| row_style(theme, status, selected))
         .on_press(Message::OpenItem(item.id))
         .into()
+}
+
+/// Artwork, or room for it until it is there.
+fn picture<'a>(reader: &Reader, id: &str, size: f32) -> Element<'a, Message> {
+    match reader.artwork.get(id) {
+        Some(handle) => image(handle.clone()).width(size).height(size).into(),
+        None => space().width(size).height(size).into(),
+    }
+}
+
+/// The frame of a panel: its title, and a way back to the article.
+fn panel<'a>(title: &'a str, content: Element<'a, Message>) -> Element<'a, Message> {
+    let header = row![
+        text(title).size(24).width(Fill),
+        button(text("Close").size(13))
+            .style(button::text)
+            .on_press(Message::ClosePanel),
+    ]
+    .align_y(Alignment::Center);
+    let body = column![header, content]
+        .spacing(16)
+        .padding(24)
+        .max_width(760);
+    scrollable(container(body).center_x(Fill))
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// A button that removes an entry, and asks to be pressed again first.
+fn remove<'a>(
+    entry: Entry,
+    label: &'a str,
+    again: &'a str,
+    reader: &Reader,
+) -> Element<'a, Message> {
+    let confirming = reader.confirming.as_ref() == Some(&entry);
+    let (label, style): (_, fn(&Theme, button::Status) -> button::Style) = if confirming {
+        (again, button::danger)
+    } else {
+        (label, button::secondary)
+    };
+    button(text(label).size(13))
+        .style(style)
+        .on_press(Message::Remove(entry))
+        .into()
+}
+
+fn devices_panel<'a>(devices: Option<&'a [Device]>, reader: &'a Reader) -> Element<'a, Message> {
+    let Some(devices) = devices else {
+        return panel("Devices", text("Loading…").style(muted).into());
+    };
+    let this = reader.me.as_ref().and_then(|me| me.device.as_ref());
+    let mut list = column![
+        text("Where pressbox is signed in. Signing a device out stops its token from working.")
+            .size(13)
+            .style(muted)
+    ]
+    .spacing(14);
+    for device in devices {
+        let name = if this == Some(&device.name) {
+            format!("{} (this device)", device.name)
+        } else {
+            device.name.clone()
+        };
+        let seen = device.last_seen.map_or_else(
+            || "never used".to_owned(),
+            |t| format!("last used {}", date(t)),
+        );
+        let facts = format!("{} · paired {} · {seen}", device.user, date(device.created));
+        list = list.push(
+            row![
+                column![text(name).size(15), text(facts).size(12).style(muted)]
+                    .spacing(2)
+                    .width(Fill),
+                remove(
+                    Entry::Device(device.name.clone()),
+                    "Sign out",
+                    "Really sign out?",
+                    reader
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+    panel("Devices", list.into())
+}
+
+fn requests_panel<'a>(
+    requests: Option<&'a [FeedRequest]>,
+    reader: &'a Reader,
+) -> Element<'a, Message> {
+    let ready = !reader.requesting && !reader.request_url.trim().is_empty();
+    let mut list = column![
+        text("Feeds are added on the server. Ask for one by its address, or its site's, and whoever runs the server sees it there.")
+            .size(13)
+            .style(muted),
+        row![
+            text_input("example.org", &reader.request_url)
+                .on_input_maybe((!reader.requesting).then_some(Message::RequestUrlChanged))
+                .on_submit(Message::RequestFeed)
+                .padding(8),
+            button(text(if reader.requesting { "Looking…" } else { "Ask" }))
+                .on_press_maybe(ready.then_some(Message::RequestFeed))
+                .padding([8, 16]),
+        ]
+        .spacing(8),
+    ]
+    .spacing(14);
+    for request in requests.into_iter().flatten() {
+        let mut about = column![
+            text(&request.url).size(15),
+            text(format!("{} · {}", request.user, date(request.requested)))
+                .size(12)
+                .style(muted),
+        ]
+        .spacing(2)
+        .width(Fill);
+        for feed in &request.feeds {
+            let title = feed.title.as_deref().unwrap_or("Untitled");
+            about = about.push(text(format!("{title} ({}): {}", feed.format, feed.url)).size(13));
+        }
+        list = list.push(
+            row![
+                about,
+                remove(
+                    Entry::Request(request.id),
+                    "Take back",
+                    "Really take back?",
+                    reader
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+    panel("Ask for a feed", list.into())
 }
 
 fn article(reader: &Reader) -> Element<'_, Message> {
@@ -371,14 +530,25 @@ fn article(reader: &Reader) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    let mut body = column![
-        text(&item.title).size(24),
-        text(meta.join(" · ")).size(13).style(muted),
-        actions,
+    let mut heading = row![
+        column![
+            text(&item.title).size(24),
+            text(meta.join(" · ")).size(13).style(muted),
+        ]
+        .spacing(12)
+        .width(Fill)
     ]
-    .spacing(12)
-    .padding(24)
-    .max_width(760);
+    .spacing(16);
+    // An episode's cover; next to an article it would only be the site's logo.
+    if item.media.is_some()
+        && let Some(id) = reader.image_id(item)
+    {
+        heading = heading.push(picture(reader, id, 110.0));
+    }
+    let mut body = column![heading, actions]
+        .spacing(12)
+        .padding(24)
+        .max_width(760);
     let playing = reader
         .playback
         .as_ref()
@@ -606,7 +776,7 @@ fn transcript(
 }
 
 /// The bar along the bottom while an episode plays.
-fn player_bar(playback: &Playback) -> Element<'_, Message> {
+fn player_bar<'a>(playback: &'a Playback, reader: &'a Reader) -> Element<'a, Message> {
     let state = &playback.state;
     let loading = playback.player.is_none();
     let control = |label: String, message: Message| {
@@ -630,7 +800,11 @@ fn player_bar(playback: &Playback) -> Element<'_, Message> {
     let progress = slider(0.0..=duration, position, Message::Scrub)
         .on_release(Message::ScrubDone)
         .width(Fill);
+    let cover = reader
+        .image_id(&playback.item)
+        .map(|id| picture(reader, id, 36.0));
     row![
+        cover,
         control("⏮".into(), Message::Chapter(false)),
         control("−10".into(), Message::SeekBy(-controls::BACK)),
         control(
@@ -1222,13 +1396,14 @@ mod tests {
     #[test]
     fn the_player_bar() {
         let mut p = playback(episode_item(1), false, false, false);
-        let mut ui = simulator(player_bar(&p));
+        let none = reader();
+        let mut ui = simulator(player_bar(&p, &none));
         assert!(ui.find("Story 1 · News (loading…)").is_ok());
         let _ = ui.click("⏸");
         assert_eq!(ui.into_messages().count(), 0, "nothing works while loading");
 
         p.player = Some(crate::player::tests::Fake::default().boxed());
-        let mut ui = simulator(player_bar(&p));
+        let mut ui = simulator(player_bar(&p, &none));
         assert!(ui.find("1:10 / 1:02:03").is_ok() && ui.find("1.5×").is_ok());
         for label in ["⏮", "−10", "⏸", "+30", "⏭", "1.5×", "■"] {
             ui.click(label).unwrap();
@@ -1255,7 +1430,7 @@ mod tests {
         p.state.duration = None;
         p.scrubbing = Some(30.0);
         p.chapters.clear();
-        assert!(shows(player_bar(&p), &["▶", "0:30"]));
+        assert!(shows(player_bar(&p, &none), &["▶", "0:30"]));
 
         // In the reader, above the banner.
         let mut reader = reader();
@@ -1269,5 +1444,81 @@ mod tests {
         assert_eq!(clock(-5.0), "0:00");
         assert_eq!(clock(65.9), "1:05");
         assert_eq!(clock(3723.0), "1:02:03");
+    }
+
+    #[test]
+    fn devices_and_requests_take_the_articles_place() {
+        let mut reader = reader();
+        reader.me = Some(Me {
+            user: "chris".into(),
+            admin: true,
+            device: Some("laptop".into()),
+        });
+        let device = |name: &str, last_seen| Device {
+            name: name.into(),
+            user: "chris".into(),
+            created: 1_793_700_000,
+            last_seen,
+        };
+        assert!(
+            simulator(devices_panel(None, &reader))
+                .find("Loading…")
+                .is_ok()
+        );
+        let devices = vec![device("laptop", Some(1_793_700_000)), device("tv", None)];
+        reader.panel = Some(Panel::Devices(Some(devices)));
+        let mut ui = simulator(reader_view(&reader));
+        assert!(ui.find("laptop (this device)").is_ok());
+        assert!(ui.find("tv").is_ok());
+        ui.click("Sign out").unwrap();
+        ui.click("Close").unwrap();
+        ui.click("Ask for a feed").unwrap();
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(messages.iter().any(|m| matches!(m, Message::ClosePanel)));
+        assert!(messages.iter().any(|m| matches!(m, Message::OpenRequests)));
+        reader.confirming = Some(Entry::Device("tv".into()));
+        let mut ui = simulator(reader_view(&reader));
+        ui.click("Really sign out?").unwrap();
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(matches!(&messages[..], [Message::Remove(Entry::Device(d))] if d == "tv"));
+
+        reader.panel = Some(Panel::Requests(Some(vec![FeedRequest {
+            id: 4,
+            user: "anna".into(),
+            url: "https://b.example".into(),
+            feeds: vec![pressbox_api::FoundFeed {
+                url: "https://b.example/feed".into(),
+                title: None,
+                format: "RSS".into(),
+            }],
+            requested: 1_793_700_000,
+        }])));
+        reader.request_url = "c.example".into();
+        let mut ui = simulator(reader_view(&reader));
+        assert!(ui.find("Untitled (RSS): https://b.example/feed").is_ok());
+        ui.click("Ask").unwrap();
+        ui.click("Take back").unwrap();
+        let messages: Vec<_> = ui.into_messages().collect();
+        assert!(matches!(
+            messages[..],
+            [Message::RequestFeed, Message::Remove(Entry::Request(4))]
+        ));
+        reader.requesting = true;
+        assert!(simulator(reader_view(&reader)).find("Looking…").is_ok());
+    }
+
+    #[test]
+    fn artwork_shows_once_there() {
+        let mut reader = reader();
+        reader.feeds[0].image_id = Some("aa".into());
+        let empty = simulator(picture(&reader, "aa", 40.0));
+        drop(empty);
+        let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
+        reader.artwork.loaded("aa".into(), Some(handle));
+        assert!(simulator(item_list(&reader)).find("Story 1").is_ok());
+        let mut episode = item(1, false, false);
+        episode.media = Some(Media::default());
+        reader.article = Some(episode);
+        assert!(simulator(article(&reader)).find("Story 1").is_ok());
     }
 }

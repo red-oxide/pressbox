@@ -5,7 +5,10 @@
 //! tested without a terminal.
 
 use anyhow::Result;
-use pressbox_api::{Chapter, Chapters, Feed, Item, ItemPage, ItemQuery, MarkRead, Transcript};
+use pressbox_api::{
+    Changes, Chapter, Chapters, Device, Feed, FeedRequest, Item, ItemPage, ItemQuery, MarkRead, Me,
+    Transcript,
+};
 use ratatui::crossterm::event::KeyCode;
 
 use crate::{
@@ -37,6 +40,12 @@ pub trait Backend {
     fn transcript(&self, id: i64) -> Result<Option<Transcript>>;
     fn queue(&self) -> Result<Vec<Item>>;
     fn set_queue(&self, ids: &[i64]) -> Result<Vec<Item>>;
+    fn changes(&self, since: Option<&str>) -> Result<Option<Changes>>;
+    fn me(&self) -> Result<Me>;
+    fn devices(&self) -> Result<Vec<Device>>;
+    fn remove_device(&self, name: &str) -> Result<()>;
+    fn feed_requests(&self) -> Result<Vec<FeedRequest>>;
+    fn remove_feed_request(&self, id: i64) -> Result<()>;
 }
 
 impl Backend for Client {
@@ -78,6 +87,24 @@ impl Backend for Client {
     }
     fn set_queue(&self, ids: &[i64]) -> Result<Vec<Item>> {
         Client::set_queue(self, ids)
+    }
+    fn changes(&self, since: Option<&str>) -> Result<Option<Changes>> {
+        Client::changes(self, since)
+    }
+    fn me(&self) -> Result<Me> {
+        Client::me(self)
+    }
+    fn devices(&self) -> Result<Vec<Device>> {
+        Client::devices(self)
+    }
+    fn remove_device(&self, name: &str) -> Result<()> {
+        Client::remove_device(self, name)
+    }
+    fn feed_requests(&self) -> Result<Vec<FeedRequest>> {
+        Client::feed_requests(self)
+    }
+    fn remove_feed_request(&self, id: i64) -> Result<()> {
+        Client::remove_feed_request(self, id)
     }
 }
 
@@ -198,6 +225,28 @@ pub enum Action {
     None,
     Quit,
     Open(String),
+    /// Ask the server for the feeds at this address, in the background, and
+    /// pass the answer to [`App::requested`].
+    RequestFeed(String),
+}
+
+/// What `D` and `F` show in place of the items.
+pub enum Panel {
+    Devices {
+        devices: Vec<Device>,
+        /// The one this client is signed in as.
+        this: Option<String>,
+    },
+    Requests(Vec<FeedRequest>),
+}
+
+impl Panel {
+    fn len(&self) -> usize {
+        match self {
+            Self::Devices { devices, .. } => devices.len(),
+            Self::Requests(requests) => requests.len(),
+        }
+    }
 }
 
 pub struct App {
@@ -213,12 +262,20 @@ pub struct App {
     pub status: String,
     /// The active search, if any. Searches ignore the unread filter.
     pub search: Option<String>,
-    /// Text being typed after `/`, while the search prompt is open.
+    /// Text being typed while a prompt is open: after `/`, or the address of
+    /// a feed to ask for, if feed requests are showing.
     pub editing: Option<String>,
     pub player: Box<dyn Player>,
     pub playing: Option<Playing>,
     /// The Up Next queue, as of the last reload or change.
     pub queue: Vec<Item>,
+    /// Where to ask for changes from; `None` before the first load, or if the
+    /// server is too old to say what changed.
+    since: Option<String>,
+    pub panel: Option<Panel>,
+    pub panel_row: usize,
+    /// Waiting for `y` to remove the panel's selected row.
+    pub confirming: bool,
 }
 
 /// Where the next page of items starts: a cursor, or an offset from a server
@@ -255,6 +312,10 @@ impl App {
             player: Box::new(Mpv::new("mpv")),
             playing: None,
             queue: Vec::new(),
+            since: None,
+            panel: None,
+            panel_row: 0,
+            confirming: false,
         }
     }
 
@@ -312,13 +373,89 @@ impl App {
     /// Reloads feeds and the item list, keeping the selections in range.
     pub fn reload(&mut self, backend: &impl Backend) {
         let result = (|| -> Result<()> {
-            self.feeds = backend.feeds()?;
-            self.feed_row = self.feed_row.min(self.feeds.len() + FIXED_ROWS - 1);
-            // Servers without a queue: Up Next stays empty.
-            self.queue = backend.queue().unwrap_or_default();
-            self.load_items(backend)
+            // Before the lists, so nothing in between is missed.
+            self.since = backend.changes(None)?.map(|c| c.next);
+            self.load_lists(backend)
         })();
         self.report(result);
+    }
+
+    fn load_lists(&mut self, backend: &impl Backend) -> Result<()> {
+        self.load_feeds(backend)?;
+        // Servers without a queue: Up Next stays empty.
+        self.queue = backend.queue().unwrap_or_default();
+        self.load_items(backend)
+    }
+
+    fn load_feeds(&mut self, backend: &impl Backend) -> Result<()> {
+        self.feeds = backend.feeds()?;
+        self.feed_row = self.feed_row.min(self.feeds.len() + FIXED_ROWS - 1);
+        Ok(())
+    }
+
+    /// Brings everything up to date with the server, without moving what is
+    /// on screen: only what changed is asked for.
+    pub fn sync(&mut self, backend: &impl Backend) {
+        let result = (|| -> Result<()> {
+            loop {
+                let Some(since) = self.since.clone() else {
+                    return self.load_lists(backend);
+                };
+                let Some(changes) = backend.changes(Some(&since))? else {
+                    self.since = None;
+                    continue;
+                };
+                self.since = Some(changes.next.clone());
+                if changes.reset {
+                    return self.load_lists(backend);
+                }
+                self.apply(&changes, backend)?;
+                if !changes.more {
+                    return Ok(());
+                }
+            }
+        })();
+        self.report(result);
+    }
+
+    fn apply(&mut self, changes: &Changes, backend: &impl Backend) -> Result<()> {
+        let known = || self.items.iter().chain(&self.queue);
+        let counts = changes.counts_changed(known());
+        let queue = changes.apply_queue(&self.queue, known());
+        self.queue = match queue {
+            Some(queue) => queue,
+            None => backend.queue()?,
+        };
+        let selected = self.items.get(self.item_row).map(|i| i.id);
+        if self.showing_queue() {
+            self.items = self.queue.clone();
+        } else {
+            let query = self.query(None);
+            // Which new items match a search is for the server to say.
+            changes.apply(&mut self.items, self.next_page.is_none(), |i| {
+                query.q.is_none()
+                    && query.feed.as_ref().is_none_or(|f| *f == i.feed_id)
+                    && query.unread.is_none_or(|unread| unread != i.read)
+                    && query.starred.is_none_or(|starred| starred == i.starred)
+            });
+        }
+        // Stay on the same item as others arrive above it.
+        self.item_row = selected
+            .and_then(|id| self.items.iter().position(|i| i.id == id))
+            .unwrap_or(self.item_row)
+            .min(self.items.len().saturating_sub(1));
+        for new in &changes.items {
+            if let Some(reader) = self.reader.as_mut().filter(|r| r.item.id == new.id) {
+                new.update(&mut reader.item);
+            }
+            if let Some(playing) = self.playing.as_mut().filter(|p| p.item.id == new.id) {
+                new.update(&mut playing.item);
+            }
+        }
+        if counts {
+            self.load_feeds(backend)?;
+        }
+        Ok(())
     }
 
     fn load_items(&mut self, backend: &impl Backend) -> Result<()> {
@@ -384,6 +521,14 @@ impl App {
 
     pub fn handle(&mut self, key: KeyCode, backend: &impl Backend) -> Action {
         self.status.clear();
+        if let Some(panel) = &self.panel {
+            if self.editing.is_some() && matches!(panel, Panel::Requests(_)) {
+                return self.edit_request(key);
+            }
+            let result = self.handle_panel(key, backend);
+            self.report(result);
+            return Action::None;
+        }
         if self.editing.is_some() {
             let result = self.edit_search(key, backend);
             self.report(result);
@@ -443,6 +588,14 @@ impl App {
                         self.status = "reloaded".into();
                     }
                 }
+                KeyCode::Char('D') => {
+                    let this = backend.me()?.device;
+                    let devices = backend.devices()?;
+                    self.open_panel(Panel::Devices { devices, this });
+                }
+                KeyCode::Char('F') => {
+                    self.open_panel(Panel::Requests(backend.feed_requests()?));
+                }
                 KeyCode::Char('R') => {
                     backend.refresh()?;
                     self.status = "server is refreshing feeds; press r in a moment".into();
@@ -453,6 +606,104 @@ impl App {
         })();
         self.report(result);
         action
+    }
+
+    fn open_panel(&mut self, panel: Panel) {
+        // Straight to asking, when there is nothing to look at.
+        if matches!(&panel, Panel::Requests(requests) if requests.is_empty()) {
+            self.editing = Some(String::new());
+        }
+        self.panel = Some(panel);
+        self.panel_row = 0;
+        self.confirming = false;
+    }
+
+    /// Keys while the devices or the feed requests are showing.
+    fn handle_panel(&mut self, key: KeyCode, backend: &impl Backend) -> Result<()> {
+        if std::mem::take(&mut self.confirming) {
+            return match key {
+                KeyCode::Char('y') => self.remove_row(backend),
+                _ => Ok(()),
+            };
+        }
+        let rows = self.panel.as_ref().map_or(0, Panel::len);
+        match key {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.panel_row = (self.panel_row + 1).min(rows.saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.panel_row = self.panel_row.saturating_sub(1),
+            KeyCode::Char('d' | 'x') => self.confirming = rows > 0,
+            KeyCode::Char('a') if matches!(self.panel, Some(Panel::Requests(_))) => {
+                self.editing = Some(String::new());
+            }
+            KeyCode::Esc | KeyCode::Char('q' | 'h') | KeyCode::Left => self.panel = None,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Signs the selected device out, or takes the selected request back.
+    fn remove_row(&mut self, backend: &impl Backend) -> Result<()> {
+        let row = self.panel_row;
+        match self.panel.as_mut() {
+            Some(Panel::Devices { devices, this }) if row < devices.len() => {
+                let name = devices[row].name.clone();
+                backend.remove_device(&name)?;
+                devices.remove(row);
+                self.status = if this.as_ref() == Some(&name) {
+                    "signed this device out; run `pressbox pair` to sign in again".into()
+                } else {
+                    format!("signed {name} out")
+                };
+            }
+            Some(Panel::Requests(requests)) if row < requests.len() => {
+                backend.remove_feed_request(requests[row].id)?;
+                let request = requests.remove(row);
+                self.status = format!("no longer asking for {}", request.url);
+            }
+            _ => {}
+        }
+        let rows = self.panel.as_ref().map_or(0, Panel::len);
+        self.panel_row = row.min(rows.saturating_sub(1));
+        Ok(())
+    }
+
+    /// Keys while typing the address of a feed to ask for.
+    fn edit_request(&mut self, key: KeyCode) -> Action {
+        let text = self.editing.get_or_insert_default();
+        match key {
+            KeyCode::Char(c) => text.push(c),
+            KeyCode::Backspace => {
+                text.pop();
+            }
+            KeyCode::Esc => self.editing = None,
+            KeyCode::Enter => {
+                let url = self.editing.take().unwrap_or_default().trim().to_owned();
+                if !url.is_empty() {
+                    self.status = format!("looking for feeds at {url}…");
+                    return Action::RequestFeed(url);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// The server's answer to [`Action::RequestFeed`].
+    pub fn requested(&mut self, result: Result<FeedRequest>) {
+        let result = result.map(|request| {
+            let found: Vec<&str> = request
+                .feeds
+                .iter()
+                .map(|f| f.title.as_deref().unwrap_or(&f.url))
+                .collect();
+            self.status = format!("asked for {}", found.join(", "));
+            if let Some(Panel::Requests(requests)) = self.panel.as_mut() {
+                requests.retain(|r| r.id != request.id);
+                requests.push(request);
+            }
+        });
+        self.report(result);
     }
 
     fn current_item(&self) -> Option<&Item> {
@@ -971,6 +1222,8 @@ impl App {
 mod tests {
     use std::cell::RefCell;
 
+    use pressbox_api::FoundFeed;
+
     use super::*;
 
     /// An in-memory server with two feeds.
@@ -984,6 +1237,9 @@ mod tests {
         offline: std::cell::Cell<bool>,
         /// Up Next, by id.
         queue: RefCell<Vec<i64>>,
+        /// What it answers about changes, in turn; nothing left is an older
+        /// server.
+        changes: RefCell<std::collections::VecDeque<Changes>>,
     }
 
     fn item(id: i64, feed: &str) -> Item {
@@ -1011,11 +1267,66 @@ mod tests {
                 paging: std::cell::Cell::new(None),
                 offline: std::cell::Cell::new(false),
                 queue: RefCell::default(),
+                changes: RefCell::default(),
             }
         }
     }
 
+    fn request(id: i64, url: &str) -> FeedRequest {
+        FeedRequest {
+            id,
+            user: "chris".into(),
+            url: url.into(),
+            feeds: vec![FoundFeed {
+                url: format!("{url}/feed"),
+                title: Some("Blog".into()),
+                format: "Atom".into(),
+            }],
+            requested: 0,
+        }
+    }
+
     impl Backend for Fake {
+        fn changes(&self, since: Option<&str>) -> Result<Option<Changes>> {
+            if let Some(since) = since {
+                self.calls.borrow_mut().push(format!("changes {since}"));
+            }
+            if self.offline.get() {
+                anyhow::bail!("offline");
+            }
+            Ok(self.changes.borrow_mut().pop_front())
+        }
+        fn me(&self) -> Result<Me> {
+            Ok(Me {
+                user: "chris".into(),
+                admin: true,
+                device: Some("laptop".into()),
+            })
+        }
+        fn devices(&self) -> Result<Vec<Device>> {
+            let device = |name: &str| Device {
+                name: name.into(),
+                user: "chris".into(),
+                created: 0,
+                last_seen: None,
+            };
+            Ok(vec![device("laptop"), device("phone")])
+        }
+        fn remove_device(&self, name: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("sign out {name}"));
+            Ok(())
+        }
+        fn feed_requests(&self) -> Result<Vec<FeedRequest>> {
+            Ok(if self.offline.get() {
+                Vec::new()
+            } else {
+                vec![request(1, "https://a.example")]
+            })
+        }
+        fn remove_feed_request(&self, id: i64) -> Result<()> {
+            self.calls.borrow_mut().push(format!("take back {id}"));
+            Ok(())
+        }
         fn feeds(&self) -> Result<Vec<Feed>> {
             let items = self.items.borrow();
             Ok(["a", "b"]
@@ -1752,6 +2063,8 @@ mod tests {
         let item = r#"{"id":7,"feed_id":"a","title":"Seven","url":null,"author":null,
             "summary":null,"content":"<p>x</p>","published":0,"read":false,"starred":false}"#;
         let (base, requests) = crate::test_server::server(vec![
+            // No changes to ask for, either.
+            (404, "{}"),
             (200, feeds),
             // No queue: an older server.
             (404, "{}"),
@@ -1797,12 +2110,13 @@ mod tests {
         assert_eq!(app.status, "error: the server rejected the token (401)");
         let paths: Vec<String> = requests
             .iter()
-            .take(14)
+            .take(15)
             .map(|h| h.split(' ').nth(1).unwrap().to_owned())
             .collect();
         assert_eq!(
             paths,
             [
+                "/api/v1/changes",
                 "/api/v1/feeds",
                 "/api/v1/queue",
                 "/api/v1/items?unread=true&limit=100",
@@ -1816,7 +2130,7 @@ mod tests {
                 "/api/v1/items/7/chapters",
                 "/api/v1/items/7/transcript",
                 "/api/v1/queue",
-                "/api/v1/feeds"
+                "/api/v1/changes"
             ]
         );
     }
@@ -1955,5 +2269,133 @@ mod tests {
             (None, None),
             "Esc cancels typing"
         );
+    }
+
+    fn press(app: &mut App, fake: &Fake, keys: &str) -> Action {
+        let mut action = Action::None;
+        for c in keys.chars() {
+            action = match c {
+                '\n' => app.handle(KeyCode::Enter, fake),
+                c => app.handle(KeyCode::Char(c), fake),
+            };
+        }
+        action
+    }
+
+    #[test]
+    fn changes_are_merged_in() {
+        let fake = Fake::new();
+        let to = |next: &str| Changes {
+            next: next.into(),
+            ..Changes::default()
+        };
+        fake.changes.borrow_mut().extend([to("1")]);
+        let mut app = App::new();
+        app.reload(&fake);
+        press(&mut app, &fake, "lj\n"); // Opens item 2, which reads it.
+        assert_eq!(app.reader.as_ref().unwrap().item.id, 2);
+
+        // Something new above it, 2 starred and 3 gone, in two parts.
+        let mut starred = item(2, "a");
+        (starred.read, starred.starred) = (true, true);
+        let mut new = item(9, "a");
+        new.published = 2000;
+        fake.items.borrow_mut().insert(0, new.clone());
+        fake.changes.borrow_mut().extend([
+            Changes {
+                items: vec![new, starred],
+                more: true,
+                ..to("2")
+            },
+            Changes {
+                removed: vec![3],
+                ..to("3")
+            },
+        ]);
+        fake.calls.borrow_mut().clear();
+        app.sync(&fake);
+        assert_eq!(*fake.calls.borrow(), ["changes 1", "changes 2"]);
+        let ids = |app: &App| app.items.iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(&app), [9, 1, 2]);
+        assert_eq!(app.item_row, 2, "still on the same item");
+        let reader = app.reader.as_ref().unwrap();
+        assert!(reader.item.starred && reader.item.content.is_some());
+        assert_eq!(app.feeds[0].unread, 2, "counted again");
+
+        // Up Next has an episode it never saw: fetched.
+        let mut episode = item(7, "b");
+        episode.media = Some(pressbox_api::Media::default());
+        fake.items.borrow_mut().push(episode);
+        fake.queue.borrow_mut().push(7);
+        fake.changes.borrow_mut().extend([Changes {
+            queue: Some(vec![7]),
+            ..to("4")
+        }]);
+        app.sync(&fake);
+        assert!(app.is_queued(7));
+
+        // The server can't say what changed, or not any more: all over again.
+        fake.changes.borrow_mut().extend([Changes {
+            reset: true,
+            ..to("5")
+        }]);
+        app.sync(&fake);
+        assert_eq!(ids(&app), [9, 1, 3, 7]);
+        fake.offline.set(true);
+        app.sync(&fake);
+        assert_eq!(app.status, "error: offline");
+        fake.offline.set(false);
+        app.sync(&fake);
+        assert_eq!(app.since, None, "as good as an older server");
+        app.sync(&fake);
+        assert_eq!(ids(&app), [9, 1, 3, 7]);
+    }
+
+    #[test]
+    fn devices_are_signed_out() {
+        let fake = Fake::new();
+        let mut app = App::new();
+        press(&mut app, &fake, "Djjd");
+        assert!(app.confirming && app.panel_row == 1);
+        press(&mut app, &fake, "nd");
+        assert!(fake.calls.borrow().is_empty(), "not without a yes");
+        press(&mut app, &fake, "y");
+        assert_eq!(*fake.calls.borrow(), ["sign out phone"]);
+        assert_eq!(app.status, "signed phone out");
+        press(&mut app, &fake, "kdy");
+        assert!(app.status.starts_with("signed this device out"));
+        press(&mut app, &fake, "d");
+        assert!(!app.confirming, "nothing left");
+        press(&mut app, &fake, "zq");
+        assert!(app.panel.is_none());
+    }
+
+    #[test]
+    fn feeds_are_asked_for() {
+        let fake = Fake::new();
+        let mut app = App::new();
+        press(&mut app, &fake, "F");
+        assert!(app.editing.is_none());
+        press(&mut app, &fake, "ax");
+        app.handle(KeyCode::Backspace, &fake);
+        app.handle(KeyCode::Up, &fake);
+        let action = press(&mut app, &fake, " b.example\n");
+        assert!(matches!(action, Action::RequestFeed(url) if url == "b.example"));
+        app.requested(Ok(request(2, "https://b.example")));
+        assert_eq!(app.status, "asked for Blog");
+        press(&mut app, &fake, "jdy");
+        assert_eq!(*fake.calls.borrow(), ["take back 2"]);
+        assert!(app.status.ends_with("https://b.example"));
+        app.requested(Err(anyhow::anyhow!("no feeds found there")));
+        assert_eq!(app.status, "error: no feeds found there");
+        assert!(matches!(press(&mut app, &fake, "a \n"), Action::None));
+        app.handle(KeyCode::Esc, &fake);
+
+        // With none waiting, it asks for one right away.
+        fake.offline.set(true);
+        press(&mut app, &fake, "F");
+        assert!(app.editing.is_some());
+        app.handle(KeyCode::Esc, &fake);
+        assert!(app.editing.is_none() && app.panel.is_some());
     }
 }

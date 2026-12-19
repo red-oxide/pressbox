@@ -11,9 +11,11 @@ use ratatui::{
     widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::app::{ALL_ROW, App, FIXED_ROWS, Pane, STARRED_ROW, UP_NEXT_ROW};
+use crate::app::{ALL_ROW, App, FIXED_ROWS, Pane, Panel, STARRED_ROW, UP_NEXT_ROW};
 
-const HELP: &str = "j/k move  enter open  / search  m read  M read below  s star  o browser  p play  a up next  A all read  u unread/all/read  r reload  R refresh  q quit";
+const HELP: &str = "j/k move  enter open  / search  m read  M read below  s star  o browser  p play  a up next  A all read  u unread/all/read  r reload  R refresh  D devices  F ask for a feed  q quit";
+const DEVICES_HELP: &str = "j/k move  d sign out  esc back";
+const REQUESTS_HELP: &str = "j/k move  a ask for a feed  d take back  esc back";
 const UP_NEXT_HELP: &str =
     "j/k move  J/K reorder  a remove  n play next  p play  enter open  h back  q quit";
 const PLAYER_HELP: &str = "p pause  ,/. seek  [/] chapter  +/- speed  x stop";
@@ -31,7 +33,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Layout::horizontal([Constraint::Percentage(25), Constraint::Min(20)]).areas(body);
 
     draw_feeds(frame, app, feeds);
-    if app.reader.is_some() {
+    if let Some(panel) = &app.panel {
+        draw_panel(frame, app, panel, right);
+    } else if app.reader.is_some() {
         let [items, reader] =
             Layout::vertical([Constraint::Percentage(35), Constraint::Min(5)]).areas(right);
         draw_items(frame, app, items);
@@ -41,12 +45,33 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 
     let line = if let Some(text) = &app.editing {
+        let (prompt, keys) = match app.panel {
+            Some(_) => ("feed or site address: ", "   enter ask  esc cancel"),
+            None => ("/", "   enter search  esc cancel"),
+        };
         Line::from(vec![
-            Span::raw("/").cyan().bold(),
+            Span::raw(prompt).cyan().bold(),
             Span::raw(text.clone()),
             Span::raw("█").cyan(),
-            Span::raw("   enter search  esc cancel").dark_gray(),
+            Span::raw(keys).dark_gray(),
         ])
+    } else if app.confirming {
+        let what = match &app.panel {
+            Some(Panel::Devices { devices, .. }) => devices
+                .get(app.panel_row)
+                .map(|d| format!("sign {} out?", d.name)),
+            Some(Panel::Requests(requests)) => requests
+                .get(app.panel_row)
+                .map(|r| format!("stop asking for {}?", r.url)),
+            None => None,
+        };
+        Line::from(format!("{}  y yes  n no", what.unwrap_or_default())).yellow()
+    } else if let (true, Some(panel)) = (app.status.is_empty(), &app.panel) {
+        let help = match panel {
+            Panel::Devices { .. } => DEVICES_HELP,
+            Panel::Requests(_) => REQUESTS_HELP,
+        };
+        Line::from(help).dark_gray()
     } else if app.status.is_empty() && app.showing_queue() && app.focus == Pane::Items {
         Line::from(UP_NEXT_HELP).dark_gray()
     } else if app.status.is_empty() {
@@ -218,6 +243,52 @@ fn draw_items(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_style(highlight(focused));
     let mut state =
         ListState::default().with_selected((!app.items.is_empty()).then_some(app.item_row));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+/// The devices signed in, or the feeds asked for.
+fn draw_panel(frame: &mut Frame, app: &App, panel: &Panel, area: Rect) {
+    let (title, rows): (String, Vec<ListItem>) = match panel {
+        Panel::Devices { devices, this } => {
+            let width = devices.iter().map(|d| d.name.chars().count()).max();
+            let rows = devices.iter().map(|d| {
+                let name = format!("{:<1$}  ", d.name, width.unwrap_or(0));
+                let mut spans = vec![Span::raw(name).bold(), Span::raw(d.user.clone()).magenta()];
+                let seen = d.last_seen.map_or("never used".to_owned(), |t| {
+                    format!("last used {}", date(t))
+                });
+                let times = format!("  paired {}, {seen}", date(d.created));
+                spans.push(Span::raw(times).dark_gray());
+                if this.as_ref() == Some(&d.name) {
+                    spans.push(Span::raw("  this device").green());
+                }
+                ListItem::new(Line::from(spans))
+            });
+            (format!(" Devices: {} ", devices.len()), rows.collect())
+        }
+        Panel::Requests(requests) => {
+            let rows = requests.iter().map(|r| {
+                let mut lines = vec![Line::from(vec![
+                    Span::raw(r.url.clone()).bold(),
+                    Span::raw(format!("  {}, {}", r.user, date(r.requested))).dark_gray(),
+                ])];
+                lines.extend(r.feeds.iter().map(|f| {
+                    let title = f.title.as_deref().unwrap_or("untitled");
+                    Line::from(format!("  {title}  {} ({})", f.url, f.format))
+                }));
+                ListItem::new(lines)
+            });
+            (
+                format!(" Feeds asked for: {} ", requests.len()),
+                rows.collect(),
+            )
+        }
+    };
+    let any = !rows.is_empty();
+    let list = List::new(rows)
+        .block(block(title, true))
+        .highlight_style(highlight(true));
+    let mut state = ListState::default().with_selected(any.then_some(app.panel_row));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -737,5 +808,63 @@ mod tests {
         assert_eq!(clock(-5.0), "0:00");
         assert_eq!(clock(65.9), "1:05");
         assert_eq!(clock(3723.0), "1:02:03");
+    }
+
+    #[test]
+    fn draws_devices_and_requests() {
+        let device = |name: &str, last_seen| pressbox_api::Device {
+            name: name.into(),
+            user: "chris".into(),
+            created: 1_793_700_000,
+            last_seen,
+        };
+        let mut app = app();
+        app.panel = Some(Panel::Devices {
+            devices: vec![device("laptop", Some(1_793_700_000)), device("tv", None)],
+            this: Some("laptop".into()),
+        });
+        let rows = screen(&app, 120, 8);
+        for text in [
+            " Devices: 2 ",
+            "this device",
+            "tv      chris",
+            "never used",
+            "d sign out",
+        ] {
+            assert!(contains(&rows, text), "{text:?}:\n{}", rows.join("\n"));
+        }
+        app.confirming = true;
+        assert!(contains(&screen(&app, 120, 8), "sign laptop out?  y yes"));
+
+        app.panel = Some(Panel::Requests(vec![pressbox_api::FeedRequest {
+            id: 1,
+            user: "anna".into(),
+            url: "https://a.example".into(),
+            feeds: vec![pressbox_api::FoundFeed {
+                url: "https://a.example/feed".into(),
+                title: None,
+                format: "RSS".into(),
+            }],
+            requested: 1_793_700_000,
+        }]));
+        assert!(contains(
+            &screen(&app, 120, 8),
+            "stop asking for https://a.example?"
+        ));
+        app.confirming = false;
+        let rows = screen(&app, 120, 8);
+        for text in [
+            " Feeds asked for: 1 ",
+            "anna, ",
+            "untitled  https://a.example/feed (RSS)",
+            "a ask for a feed",
+        ] {
+            assert!(contains(&rows, text), "{text:?}:\n{}", rows.join("\n"));
+        }
+        app.editing = Some("b.ex".into());
+        assert!(contains(
+            &screen(&app, 120, 8),
+            "feed or site address: b.ex█"
+        ));
     }
 }

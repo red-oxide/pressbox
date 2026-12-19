@@ -8,9 +8,9 @@
 use std::time::Duration;
 
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery, Me,
-    PairApproved, PairRequest, PairStart, Position, Queue, QueueOrder, Transcript, Updated,
-    Version,
+    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed,
+    FeedRequest, Flag, Item, ItemPage, ItemQuery, Me, NewFeedRequest, PairApproved, PairRequest,
+    PairStart, Position, Queue, QueueOrder, Transcript, Updated, Version,
 };
 use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -19,6 +19,14 @@ pub type Result<T> = std::result::Result<T, String>;
 
 /// How often `pair_wait` asks whether the code has been approved.
 const PAIR_POLL: Duration = Duration::from_secs(2);
+
+/// Finding a feed's address can take the server this long.
+const FIND_FEEDS: Duration = Duration::from_secs(60);
+/// The server says something at least this often while a client listens for
+/// changes; after twice as long the connection is dead.
+const KEEP_ALIVE: Duration = Duration::from_secs(25);
+/// The longest wait before trying to listen again.
+const LISTEN_AGAIN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -48,6 +56,11 @@ impl Client {
             token: Some(token),
             ..self.clone()
         }
+    }
+
+    /// What tells one client from another.
+    pub fn identity(&self) -> (&str, Option<&str>) {
+        (&self.base, self.token.as_deref())
     }
 
     pub fn server(&self) -> &str {
@@ -161,6 +174,136 @@ impl Client {
         let path = format!("/api/v1/feeds/{feed}/read-all");
         let updated: Updated = Self::json(self.request(Method::POST, &path)).await?;
         Ok(updated.updated)
+    }
+
+    /// What changed since `since`, or (without it) where to start from.
+    /// `None` from a server too old to say.
+    pub async fn changes(self, since: Option<String>) -> Result<Option<Changes>> {
+        let query = ChangesQuery { since, limit: None };
+        Self::optional(self.request(Method::GET, "/api/v1/changes").query(&query)).await
+    }
+
+    /// Calls `changed` each time the server says something did, until the
+    /// connection ends or `changed` returns false. Returns whether there is
+    /// any use in connecting again.
+    async fn listen(&self, mut changed: impl FnMut() -> bool) -> Result<bool> {
+        // A connection of its own, as this one is meant to last.
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(KEEP_ALIVE * 2)
+            .build()
+            .map_err(describe)?;
+        let client = Self {
+            http,
+            ..self.clone()
+        };
+        let resp = client
+            .request(Method::GET, "/api/v1/events")
+            .send()
+            .await
+            .map_err(describe)?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !resp.status().is_success() {
+            return Err(failure(resp).await);
+        }
+        let mut resp = resp;
+        let mut line = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(describe)? {
+            for byte in chunk {
+                if byte != b'\n' {
+                    line.push(byte);
+                    continue;
+                }
+                // Each event has one line of data. What it says is of no use
+                // here: the changes themselves are asked for.
+                if line.starts_with(b"data:") && !changed() {
+                    return Ok(false);
+                }
+                line.clear();
+            }
+        }
+        Ok(true)
+    }
+
+    /// As [`Self::listen`], connecting again (after `wait`, and up to a minute
+    /// while that fails) for as long as someone listens.
+    pub async fn follow(self, wait: Duration, mut changed: impl FnMut() -> bool) {
+        let mut failures = 0;
+        loop {
+            let mut heard = false;
+            let again = self.listen(|| {
+                heard = true;
+                changed()
+            });
+            if matches!(again.await, Ok(false)) {
+                return;
+            }
+            failures = if heard { 0 } else { failures + 1 };
+            tokio::time::sleep((wait * (1 << failures.min(6))).min(LISTEN_AGAIN)).await;
+        }
+    }
+
+    /// A feed's or episode's artwork, 200 or 600 pixels wide or high.
+    pub async fn image(self, id: String, size: u32) -> Result<Vec<u8>> {
+        let req = self
+            .request(Method::GET, &format!("/api/v1/images/{id}"))
+            .query(&[("size", size)])
+            // The server may have to fetch it first.
+            .timeout(Duration::from_secs(45));
+        let body = Self::send(req).await?.bytes().await.map_err(describe)?;
+        Ok(body.into())
+    }
+
+    /// The devices signed in: everyone's for an admin.
+    pub async fn devices(self) -> Result<Vec<Device>> {
+        Self::optional(self.request(Method::GET, "/api/v1/devices"))
+            .await?
+            .ok_or_else(|| "This server can't list devices; upgrade pressboxd.".into())
+    }
+
+    /// Signs a device out.
+    pub async fn remove_device(self, name: String) -> Result<()> {
+        // A device's name can have anything in it.
+        let mut url = reqwest::Url::parse(&format!("{}/api/v1/devices", self.base))
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.push(&name);
+        }
+        let path = url.as_str().strip_prefix(&self.base).unwrap_or_default();
+        Self::send(self.request(Method::DELETE, path))
+            .await
+            .map(drop)
+    }
+
+    /// Signs this device out: its token stops working.
+    pub async fn sign_out(self) -> Result<()> {
+        Self::send(self.request(Method::DELETE, "/api/v1/me"))
+            .await
+            .map(drop)
+    }
+
+    /// The feeds asked for and not followed yet: everyone's for an admin.
+    pub async fn feed_requests(self) -> Result<Vec<FeedRequest>> {
+        Self::optional(self.request(Method::GET, "/api/v1/feed-requests"))
+            .await?
+            .ok_or_else(|| "This server can't be asked for feeds; upgrade pressboxd.".into())
+    }
+
+    /// Asks for the feeds at `url`, which takes a while.
+    pub async fn request_feed(self, url: String) -> Result<FeedRequest> {
+        let req = self
+            .request(Method::POST, "/api/v1/feed-requests")
+            .timeout(FIND_FEEDS)
+            .json(&NewFeedRequest { url });
+        Self::json(req).await
+    }
+
+    pub async fn remove_feed_request(self, id: i64) -> Result<()> {
+        Self::send(self.request(Method::DELETE, &format!("/api/v1/feed-requests/{id}")))
+            .await
+            .map(drop)
     }
 
     pub async fn refresh(self) -> Result<()> {
@@ -567,5 +710,73 @@ mod tests {
             normalize_server(" http://10.0.0.2:8470 "),
             "http://10.0.0.2:8470"
         );
+    }
+
+    #[tokio::test]
+    async fn devices_images_and_old_servers() {
+        let (base, requests) = server(vec![
+            (
+                200,
+                r#"[{"name":"my phone","user":"chris","created":0,"last_seen":null}]"#,
+            ),
+            (204, ""),
+            (404, "{}"),
+            (404, "{}"),
+            (200, "a picture"),
+            (404, "{}"),
+        ]);
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        assert_eq!(client.clone().devices().await.unwrap()[0].name, "my phone");
+        let name = "my phone/2?".to_owned();
+        client.clone().remove_device(name).await.unwrap();
+        assert!(
+            client
+                .clone()
+                .devices()
+                .await
+                .unwrap_err()
+                .contains("upgrade")
+        );
+        let old = client.clone().feed_requests().await.unwrap_err();
+        assert!(old.contains("upgrade"), "{old}");
+        let picture = client.clone().image("ab".into(), 200).await.unwrap();
+        assert_eq!(picture, b"a picture");
+        assert_eq!(client.clone().changes(Some("n".into())).await, Ok(None));
+        let lines: Vec<String> = requests
+            .iter()
+            .map(|r| {
+                r.lines()
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(" http/1.1")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(lines[1], "delete /api/v1/devices/my%20phone%2f2%3f");
+        assert_eq!(lines[4], "get /api/v1/images/ab?size=200");
+        assert_eq!(lines[5], "get /api/v1/changes?since=n");
+    }
+
+    #[tokio::test]
+    async fn follows_until_there_is_nothing_to_follow() {
+        let (base, _requests) = server(vec![
+            (500, "{}"),
+            (
+                200,
+                ": hi\n\nevent: change\ndata: {}\n\nevent: change\ndata: {}\n\n",
+            ),
+            (200, "event: change\ndata: {}\n\n"),
+            (404, "{}"),
+            (200, "data: {}\n\n"),
+        ]);
+        let client = Client::new(&base, Some("t".into())).unwrap();
+        let mut heard = 0;
+        let count = || {
+            heard += 1;
+            true
+        };
+        client.clone().follow(Duration::ZERO, count).await;
+        assert_eq!(heard, 3, "over two connections, until an older server");
+        client.follow(Duration::ZERO, || false).await;
     }
 }

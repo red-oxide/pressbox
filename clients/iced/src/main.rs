@@ -5,6 +5,7 @@
 
 mod api;
 mod app;
+mod artwork;
 mod config;
 mod controls;
 mod player;
