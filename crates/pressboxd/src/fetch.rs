@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(fetch(&state, rss(6, "Item")), 6);
         let oldest = state.reader().items(user, &Default::default()).unwrap();
         let oldest = oldest.items.last().unwrap().id;
-        state.db().set_starred(user, oldest, true).unwrap();
+        state.db().set_starred(user, oldest, true, 0).unwrap();
 
         // With room for three, the rest are pruned, except the starred one.
         state.max_items_per_feed = 3;

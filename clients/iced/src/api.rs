@@ -98,14 +98,14 @@ impl Client {
     pub async fn set_read(self, id: i64, value: bool) -> Result<()> {
         let req = self
             .request(Method::PUT, &format!("/api/v1/items/{id}/read"))
-            .json(&Flag { value });
+            .json(&Flag { value, at: None });
         Self::send(req).await.map(drop)
     }
 
     pub async fn set_starred(self, id: i64, value: bool) -> Result<()> {
         let req = self
             .request(Method::PUT, &format!("/api/v1/items/{id}/starred"))
-            .json(&Flag { value });
+            .json(&Flag { value, at: None });
         Self::send(req).await.map(drop)
     }
 
@@ -113,7 +113,7 @@ impl Client {
     pub async fn set_position(self, id: i64, position: u32) -> Result<()> {
         let req = self
             .request(Method::PUT, &format!("/api/v1/items/{id}/position"))
-            .json(&Position { position });
+            .json(&Position { position, at: None });
         Self::send(req).await.map(drop)
     }
 
@@ -140,7 +140,7 @@ impl Client {
     pub async fn set_queue(self, ids: Vec<i64>) -> Result<Vec<Item>> {
         let req = self
             .request(Method::PUT, "/api/v1/queue")
-            .json(&QueueOrder { ids });
+            .json(&QueueOrder { ids, at: None });
         Ok(Self::json::<Queue>(req).await?.items)
     }
 

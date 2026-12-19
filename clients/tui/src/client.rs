@@ -103,7 +103,7 @@ impl Client {
         let path = format!("/api/v1/items/{id}/read");
         Self::send(
             self.request(reqwest::Method::PUT, &path)
-                .json(&Flag { value }),
+                .json(&Flag { value, at: None }),
         )?;
         Ok(())
     }
@@ -112,7 +112,7 @@ impl Client {
         let path = format!("/api/v1/items/{id}/starred");
         Self::send(
             self.request(reqwest::Method::PUT, &path)
-                .json(&Flag { value }),
+                .json(&Flag { value, at: None }),
         )?;
         Ok(())
     }
@@ -122,7 +122,7 @@ impl Client {
         let path = format!("/api/v1/items/{id}/position");
         Self::send(
             self.request(reqwest::Method::PUT, &path)
-                .json(&Position { position }),
+                .json(&Position { position, at: None }),
         )?;
         Ok(())
     }
@@ -161,7 +161,10 @@ impl Client {
     pub fn set_queue(&self, ids: &[i64]) -> Result<Vec<Item>> {
         let resp = self
             .request(reqwest::Method::PUT, "/api/v1/queue")
-            .json(&QueueOrder { ids: ids.to_vec() })
+            .json(&QueueOrder {
+                ids: ids.to_vec(),
+                at: None,
+            })
             .send()?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("the server has no Up Next queue; upgrade pressboxd");

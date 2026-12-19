@@ -29,9 +29,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery,
-    MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart, PendingPairing, Position,
-    Queue, QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, ErrorResponse, Feed, Flag, Item,
+    ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
+    PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -53,6 +53,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(feeds))
         .routes(routes!(read_all))
         .routes(routes!(items))
+        .routes(routes!(changes))
         .routes(routes!(mark_read))
         .routes(routes!(item))
         .routes(routes!(set_read))
@@ -347,7 +348,40 @@ async fn item(
         .ok_or(ApiError::NotFound)
 }
 
-/// Marks an item read or unread. Marking it read takes it out of Up Next.
+/// When a change a client sends was made: now, unless it says earlier. A
+/// clock running ahead can't make a change outlast the ones after it.
+fn changed_at(at: Option<i64>) -> i64 {
+    at.unwrap_or(i64::MAX).min(now())
+}
+
+/// What changed since an earlier call: new, updated and removed items, read,
+/// starred and position changes, and Up Next. Start with no `since`, then
+/// fetch the lists, then keep asking with the `next` of the last answer.
+#[utoipa::path(
+    get, path = "/changes", operation_id = "listChanges", tag = tag::ITEMS,
+    params(ChangesQuery),
+    responses(
+        (status = 200, body = Changes),
+        (status = 400, description = "A malformed `since`", body = ErrorResponse),
+    ),
+)]
+async fn changes(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Query(query): Query<ChangesQuery>,
+) -> ApiResult<Json<Changes>> {
+    let changes = state
+        .read(move |db| db.changes(user.id, query.since.as_deref(), query.limit, now()))
+        .await;
+    match changes {
+        Ok(changes) => Ok(Json(changes)),
+        Err(e) if e.is::<BadCursor>() => Err(ApiError::BadRequest("invalid since")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Marks an item read or unread. Marking it read takes it out of Up Next. A
+/// change older than the one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/read", operation_id = "setRead", tag = tag::ITEMS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Flag,
@@ -364,12 +398,12 @@ async fn set_read(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_read(user.id, id, flag.value))
+            .write(move |db| db.set_read(user.id, id, flag.value, changed_at(flag.at)))
             .await?,
     )
 }
 
-/// Stars or unstars an item.
+/// Stars or unstars an item. A change older than the one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/starred", operation_id = "setStarred", tag = tag::ITEMS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Flag,
@@ -386,12 +420,13 @@ async fn set_starred(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_starred(user.id, id, flag.value))
+            .write(move |db| db.set_starred(user.id, id, flag.value, changed_at(flag.at)))
             .await?,
     )
 }
 
-/// Saves where the user stopped playing an episode. The last write wins.
+/// Saves where the user stopped playing an episode. A position older than the
+/// one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/position", operation_id = "setPosition", tag = tag::PODCASTS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Position,
@@ -408,7 +443,7 @@ async fn set_position(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_position(user.id, id, body.position))
+            .write(move |db| db.set_position(user.id, id, body.position, changed_at(body.at)))
             .await?,
     )
 }
@@ -426,12 +461,13 @@ async fn queue(
     Ok(Json(Queue { items }))
 }
 
-/// Replaces the Up Next queue with `ids`, in order.
+/// Replaces the Up Next queue with `ids`, in order, unless it was replaced
+/// later than `at`. Answers with the queue as it is then.
 #[utoipa::path(
     put, path = "/queue", operation_id = "setQueue", tag = tag::PODCASTS,
     request_body = QueueOrder,
     responses(
-        (status = 200, description = "The new queue", body = Queue),
+        (status = 200, description = "The queue", body = Queue),
         (status = 400, description = "More than 500 episodes", body = ErrorResponse),
     ),
 )]
@@ -444,7 +480,7 @@ async fn set_queue(
         return Err(ApiError::BadRequest("the queue holds at most 500 episodes"));
     }
     let items = state
-        .write(move |db| db.set_queue(user.id, &order.ids))
+        .write(move |db| db.set_queue(user.id, &order.ids, changed_at(order.at)))
         .await?;
     Ok(Json(Queue { items }))
 }
@@ -623,7 +659,7 @@ async fn read_all(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Updated>> {
     let updated = state
-        .write(move |db| db.mark_feed_read(user.id, &id))
+        .write(move |db| db.mark_feed_read(user.id, &id, now()))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(Updated { updated }))
@@ -646,7 +682,7 @@ async fn mark_read(
 ) -> ApiResult<Json<Updated>> {
     check_search(&req.query)?;
     let updated = state
-        .write(move |db| db.mark_read(user.id, &req.query, req.from))
+        .write(move |db| db.mark_read(user.id, &req.query, req.from, now()))
         .await?;
     Ok(Json(Updated { updated }))
 }
@@ -1494,6 +1530,48 @@ mod tests {
         assert_eq!(
             client_address(&proxied, &axum::http::HeaderMap::new(), None),
             "unknown"
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_sync_a_second_client() {
+        let (s, chris, anna) = household().await;
+        let changes = async |query: &str, token: &String| {
+            let uri = format!("/api/v1/changes{query}");
+            let (status, body) = call(&s, "GET", &uri, None, Some(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Changes>(&body).unwrap()
+        };
+        let start = changes("", &chris).await;
+        assert!(start.items.is_empty());
+        let (_, body) = call(&s, "GET", "/api/v1/items", None, Some(&chris)).await;
+        let item = serde_json::from_str::<ItemPage>(&body).unwrap().items[0].id;
+
+        let read = format!("/api/v1/items/{item}/read");
+        let put = async |body: &str| {
+            let (status, _) = call(&s, "PUT", &read, Some(body), Some(&chris)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        };
+        put(r#"{"value":true}"#).await;
+        // Made before that, sent after.
+        put(r#"{"value":false,"at":5}"#).await;
+        let since = format!("?since={}&limit=10", start.next);
+        let news = changes(&since, &chris).await;
+        assert_eq!(news.items.len(), 1);
+        assert!(news.items[0].read && news.items[0].id == item);
+        assert!(changes(&since, &anna).await.items.is_empty());
+
+        // A clock running ahead doesn't hold off later changes.
+        put(r#"{"value":true,"at":99999999999}"#).await;
+        put(r#"{"value":false}"#).await;
+        let news = changes(&format!("?since={}", news.next), &chris).await;
+        assert!(!news.items[0].read);
+
+        let uri = "/api/v1/changes?since=nonsense";
+        let (status, body) = call(&s, "GET", uri, None, Some(&chris)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, r#"{"error":"invalid since"}"#)
         );
     }
 

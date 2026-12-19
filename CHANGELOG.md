@@ -43,6 +43,14 @@ own releases.
 
 ### Server
 
+- `GET /api/v1/changes` says what changed for a user since an earlier call: new,
+  updated and removed items, read, starred and position changes, and Up Next. A
+  client with its own copy no longer has to fetch its lists again.
+
+- Read, starred, position and queue writes take an optional `at`, when the change
+  was made. One older than what the server has is ignored, so a client coming
+  back online doesn't undo newer changes.
+
 - A container image, `ghcr.io/red-oxide/pressbox`, for x86_64 and aarch64, with
   `pressboxd` and `pressboxctl`. It is built with Nix, runs as a user other than
   root, and is published with each release. `contrib/` has a Quadlet and a
