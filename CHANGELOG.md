@@ -142,6 +142,9 @@ own releases.
 - Screenshots of the Android app's item list and player in the Android guide,
   light and dark.
 
+- Screenshots of the iPhone app in the iPhone and pairing guides, light and
+  dark: the item list, the player and a pairing code.
+
 - devfmt only formats Nix, shell, just, TOML, Markdown, JSON and YAML unless
   told otherwise, so `nix/treefmt.nix` turns on Rust.
 
