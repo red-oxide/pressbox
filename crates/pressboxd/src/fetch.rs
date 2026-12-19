@@ -18,6 +18,7 @@ use std::{
 
 use anyhow::Result;
 use futures::StreamExt;
+use pressbox_api::FoundFeed;
 use reqwest::{
     StatusCode,
     header::{
@@ -30,6 +31,7 @@ use tracing::{info, warn};
 use crate::{
     AppState,
     db::{FetchResult, FetchTarget},
+    discover::discover,
     parse::{ParsedFeed, RawItem, parse_raw},
     sanitize,
 };
@@ -682,6 +684,17 @@ async fn fetch_articles(state: &Arc<AppState>, feed: &str) {
             warn!(feed, url, "storing article: {e:#}");
         }
     }
+}
+
+/// Finds the feeds at an address a user gave: public addresses only, like
+/// anything else that isn't from the configuration.
+pub async fn find_feeds(links: &Links, url: String) -> Result<Vec<FoundFeed>, String> {
+    discover(url, |url| async move {
+        let resp = links.get(&url).await?;
+        let ended_up = resp.url().to_string();
+        Ok((ended_up, read_limited(resp, MAX_PAGE, "page").await?))
+    })
+    .await
 }
 
 /// Fetches a small file (a podcast's chapters or transcript), up to `max`

@@ -68,6 +68,10 @@ own releases.
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
 
+- Apps can ask for feeds, with `/api/v1/feed-requests`. `pressboxctl requests`
+  prints them as configuration to paste, and a request goes away once its feed is
+  added.
+
 - `GET /api/v1/devices` lists where a user is signed in, and
   `DELETE /api/v1/devices/{name}` signs a device out: their own, or anyone's for
   admins. Only `pressboxctl` could before.

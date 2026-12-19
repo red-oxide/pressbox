@@ -19,6 +19,8 @@ image, run it inside: `podman exec pressbox pressboxctl status`.
 | `devices [--user U]` | Paired devices, their users, when each was last seen |
 | `revoke NAME` | Revoke a device's token |
 | `add-device NAME [--user U]` | Create a device and print its token |
+| `requests [--toml]` | Feeds people asked for in their apps, as Nix or TOML to add |
+| `dismiss ID` | Turn one of those down |
 | `backup [--keep N]` | Back up now (scheduled backups are daily by default) |
 | `refresh` | Fetch every feed now (except ones fetched a moment ago) |
 | `opml-export [--user U]` | Print a user's feeds as OPML |

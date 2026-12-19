@@ -35,15 +35,16 @@ use axum::{
 use futures::StreamExt;
 use pressbox_api::{
     ApproveRequest, Approved, ChangeEvent, Changes, ChangesQuery, Chapters, Device, ErrorResponse,
-    Feed, Flag, Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest,
-    PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
+    Feed, FeedRequest, Flag, Item, ItemPage, ItemQuery, MarkRead, Me, NewFeedRequest, PairApproved,
+    PairPending, PairRequest, PairStart, PendingPairing, Position, Queue, QueueOrder, Transcript,
+    Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     AppState,
-    db::{AuthUser, BadCursor, MAX_QUEUE},
+    db::{AuthUser, BadCursor, MAX_QUEUE, Requested},
     fetch::{self, now},
     media,
     pairing::{PollState, StartError, hash_token},
@@ -69,6 +70,8 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(transcript))
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
+        .routes(routes!(feed_requests, request_feed))
+        .routes(routes!(withdraw_request))
         .routes(routes!(me, unpair))
         .routes(routes!(devices))
         .routes(routes!(revoke_device))
@@ -157,7 +160,9 @@ pub enum ApiError {
     BadRequest(&'static str),
     /// A file the request needed from elsewhere couldn't be had.
     BadGateway(&'static str),
-    TooManyRequests,
+    TooManyRequests(&'static str),
+    /// What was asked for is so already.
+    Conflict(&'static str),
     Internal(anyhow::Error),
 }
 
@@ -175,7 +180,8 @@ impl IntoResponse for ApiError {
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
             Self::BadGateway(m) => (StatusCode::BAD_GATEWAY, m),
-            Self::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too many pending pairings"),
+            Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m),
+            Self::Conflict(m) => (StatusCode::CONFLICT, m),
             Self::Internal(e) => {
                 tracing::error!("{e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
@@ -332,6 +338,110 @@ async fn feeds(
     Extension(user): User,
 ) -> ApiResult<Json<Vec<Feed>>> {
     Ok(Json(state.read(move |db| db.feeds(user.id)).await?))
+}
+
+/// Feeds the user asked for and doesn't follow yet. Admins see everyone's.
+#[utoipa::path(
+    get, path = "/feed-requests", operation_id = "listFeedRequests", tag = tag::FEEDS,
+    responses((status = 200, body = Vec<FeedRequest>)),
+)]
+async fn feed_requests(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+) -> ApiResult<Json<Vec<FeedRequest>>> {
+    let whose = (!user.admin).then_some(user.id);
+    Ok(Json(state.read(move |db| db.feed_requests(whose)).await?))
+}
+
+/// Asks whoever keeps the configuration to add a feed, by its address or that
+/// of a site that has one. Takes as long as looking for it does. Asking for the
+/// same address again looks again, and keeps the one request.
+#[utoipa::path(
+    post, path = "/feed-requests", operation_id = "requestFeed", tag = tag::FEEDS,
+    request_body = NewFeedRequest,
+    responses(
+        (status = 201, body = FeedRequest),
+        (status = 400, description = "Not a web address, or no feed was found there", body = ErrorResponse),
+        (status = 409, description = "The user follows that feed already", body = ErrorResponse),
+        (status = 429, description = "Too many requests are waiting", body = ErrorResponse),
+        (status = 502, description = "The address couldn't be fetched", body = ErrorResponse),
+    ),
+)]
+async fn request_feed(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Json(req): Json<NewFeedRequest>,
+) -> ApiResult<(StatusCode, Json<FeedRequest>)> {
+    let url = web_address(&req.url).ok_or(ApiError::BadRequest("that is not a web address"))?;
+    let looked = async {
+        let _slot = state.request_slots.acquire().await;
+        fetch::find_feeds(&state.links, url.clone()).await
+    };
+    let feeds = tokio::time::timeout(FIND_FEEDS, looked)
+        .await
+        .unwrap_or_else(|_| Err("took too long".to_owned()))
+        .map_err(|e| {
+            tracing::info!(url, "looking for a requested feed: {e}");
+            ApiError::BadGateway("could not fetch that address")
+        })?;
+    if feeds.is_empty() {
+        return Err(ApiError::BadRequest("no feed was found at that address"));
+    }
+    let name = user.name;
+    let requested = state
+        .write(move |db| db.add_feed_request(user.id, &url, &feeds, now()))
+        .await?;
+    match requested {
+        Requested::Added(request) => {
+            tracing::info!("{name} asked for the feed at {}", request.url);
+            Ok((StatusCode::CREATED, Json(request)))
+        }
+        Requested::Followed => Err(ApiError::Conflict("you already follow that feed")),
+        Requested::TooMany => Err(ApiError::TooManyRequests(
+            "you have asked for too many feeds; wait for some to be added",
+        )),
+    }
+}
+
+/// The longest to look for a requested feed. Apps give up after a minute.
+const FIND_FEEDS: Duration = Duration::from_secs(45);
+
+/// An address as people type it, `example.org` included, as a URL.
+fn web_address(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty() || typed.len() > 2000 {
+        return None;
+    }
+    let url = if typed.contains("://") {
+        url::Url::parse(typed)
+    } else {
+        url::Url::parse(&format!("https://{typed}"))
+    };
+    url.ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+        .map(String::from)
+}
+
+/// Takes back a feed request, or, for admins, turns anyone's down.
+#[utoipa::path(
+    delete, path = "/feed-requests/{id}", operation_id = "withdrawFeedRequest", tag = tag::FEEDS,
+    params(("id" = i64, Path, description = "The request's `id`")),
+    responses(
+        (status = 204, description = "Done"),
+        (status = 404, description = "No such request, or not this user's", body = ErrorResponse),
+    ),
+)]
+async fn withdraw_request(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    let whose = (!user.admin).then_some(user.id);
+    found(
+        state
+            .write(move |db| db.remove_feed_request(id, whose))
+            .await?,
+    )
 }
 
 /// A page of items, newest first. To get the next page, pass the previous
@@ -854,7 +964,9 @@ async fn pair_start(
         Err(StartError::InvalidName) => Err(ApiError::BadRequest(
             "name must be 1-40 letters, digits, '-', '_' or '.'",
         )),
-        Err(StartError::TooMany | StartError::TooManyFromClient) => Err(ApiError::TooManyRequests),
+        Err(StartError::TooMany | StartError::TooManyFromClient) => {
+            Err(ApiError::TooManyRequests("too many pending pairings"))
+        }
     }
 }
 
@@ -1675,6 +1787,110 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
         // Itself, too.
         assert_eq!(revoke("laptop", &chris).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn feeds_are_asked_for() {
+        let site = Router::new()
+            .route(
+                "/",
+                get(|| async {
+                    r#"<link rel="alternate" type="application/rss+xml" href="/rss">"#
+                }),
+            )
+            .route(
+                "/rss",
+                get(|| async { "<rss version=\"2.0\"><channel><title>S</title></channel></rss>" }),
+            )
+            .route("/empty/page", get(|| async { "nothing here" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let (s, chris, anna) = household().await;
+        let mut s = Arc::into_inner(s).unwrap();
+        let ask = async |s: &Arc<AppState>, url: &str, token: &String| {
+            let body = serde_json::json!({ "url": url }).to_string();
+            call(s, "POST", "/api/v1/feed-requests", Some(&body), Some(token)).await
+        };
+
+        // A user can't have the server look around its own network.
+        let private = Arc::new(s);
+        let (status, _) = ask(&private, &format!("http://{addr}/"), &anna).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        s = Arc::into_inner(private).unwrap();
+        s.links =
+            fetch::Links::unrestricted(reqwest::Client::builder().no_proxy().build().unwrap());
+        let s = Arc::new(s);
+
+        let (status, body) = ask(&s, &format!(" http://{addr} "), &anna).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let request: FeedRequest = serde_json::from_str(&body).unwrap();
+        assert_eq!(request.user, "anna");
+        assert_eq!(request.url, format!("http://{addr}/"));
+        assert_eq!(request.feeds.len(), 1);
+        assert_eq!(request.feeds[0].url, format!("http://{addr}/rss"));
+        // Asked again: the same one.
+        let (_, again) = ask(&s, &format!("http://{addr}/"), &anna).await;
+        assert_eq!(again, body);
+
+        for (url, expected) in [
+            ("", StatusCode::BAD_REQUEST),
+            ("ftp://example.org/", StatusCode::BAD_REQUEST),
+            (&format!("http://{addr}/empty/page"), StatusCode::CREATED),
+            (&format!("http://{addr}/missing"), StatusCode::BAD_GATEWAY),
+        ] {
+            // The empty page has no links, but its site has one at `/rss`.
+            assert_eq!(ask(&s, url, &chris).await.0, expected, "{url}");
+        }
+
+        let list = async |token: &String| {
+            let (_, body) = call(&s, "GET", "/api/v1/feed-requests", None, Some(token)).await;
+            let requests: Vec<FeedRequest> = serde_json::from_str(&body).unwrap();
+            requests.into_iter().map(|r| r.user).collect::<Vec<_>>()
+        };
+        assert_eq!(list(&anna).await, ["anna"]);
+        assert_eq!(list(&chris).await, ["anna", "chris"], "an admin: all");
+
+        let delete = async |id: i64, token: &String| {
+            let uri = format!("/api/v1/feed-requests/{id}");
+            call(&s, "DELETE", &uri, None, Some(token)).await.0
+        };
+        assert_eq!(delete(request.id + 1, &anna).await, StatusCode::NOT_FOUND);
+        assert_eq!(delete(request.id, &chris).await, StatusCode::NO_CONTENT);
+        assert_eq!(list(&chris).await, ["chris"]);
+
+        // One she follows, and one too many.
+        s.db().break_with(&format!(
+            "INSERT INTO sources (url) VALUES ('http://{addr}/rss');
+             INSERT INTO subscriptions (user_id, feed_id, source)
+             SELECT id, 's', 'http://{addr}/rss' FROM users WHERE name = 'anna';"
+        ));
+        let (status, _) = ask(&s, &format!("http://{addr}/rss"), &anna).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        s.db().break_with(
+            "WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+             INSERT INTO feed_requests (user_id, url, feeds, requested)
+             SELECT u.id, i, '[]', 0 FROM n, users u WHERE u.name = 'chris';",
+        );
+        let (status, _) = ask(&s, &format!("http://{addr}/rss"), &chris).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn reads_addresses_as_typed() {
+        let address = |typed: &str| web_address(typed);
+        assert_eq!(
+            address("example.org").as_deref(),
+            Some("https://example.org/")
+        );
+        assert_eq!(
+            address(" HTTP://Example.org/a b ").as_deref(),
+            Some("http://example.org/a%20b")
+        );
+        for bad in ["", "file:///etc/passwd", "https://", "javascript:alert(1)"] {
+            assert_eq!(address(bad), None, "{bad}");
+        }
+        assert_eq!(address(&"a".repeat(3000)), None);
     }
 
     #[tokio::test]

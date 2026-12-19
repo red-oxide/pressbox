@@ -70,6 +70,11 @@ Moving from another reader? Export OPML from it and run
 you don't know, `pressboxctl discover https://example.org` finds its feeds and
 prints them as Nix.
 
+Apps can ask for a feed. `pressboxctl requests` lists what people asked for, as
+Nix to paste into `feeds` or into one person's `users.<name>.feeds`. A request
+goes away once the person who asked follows the feed, or with
+`pressboxctl dismiss`.
+
 Some feeds carry only a summary or the first paragraph. For those, set
 `fullText = true` on the feed: pressbox fetches each new item's page and keeps
 its main content (the article, without navigation, ads or comments), sanitized

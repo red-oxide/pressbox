@@ -14,7 +14,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use pressbox_api::{
-    ChangeEvent, Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo,
+    ChangeEvent, Changes, Device, Feed, FeedRequest, FoundFeed, Item, ItemPage, ItemQuery, Media,
+    MovedFeed, UserInfo,
 };
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
@@ -300,6 +301,18 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sources ADD COLUMN moved_to TEXT;
     ALTER TABLE sources ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
     ",
+    // 14: feeds people asked for, with what was found at the address they gave
+    // (the API's `[FoundFeed]` in JSON).
+    r"
+    CREATE TABLE feed_requests (
+        id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        url       TEXT NOT NULL,
+        feeds     TEXT NOT NULL,
+        requested INTEGER NOT NULL,
+        UNIQUE (user_id, url)
+    );
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -311,6 +324,9 @@ pub const FAILING_REFRESH_GAP: i64 = 600;
 /// How long a deleted item is reported as removed, in seconds. A client
 /// that last synced longer ago starts over.
 const REMOVED_KEPT: i64 = 30 * 86_400;
+
+/// The most feed requests a user can have waiting.
+const MAX_FEED_REQUESTS: u32 = 20;
 
 /// The most episodes a user's queue holds.
 pub const MAX_QUEUE: usize = 500;
@@ -654,6 +670,13 @@ impl Db {
                 )?;
             }
             collect_garbage(&tx)?;
+            tx.execute(
+                "DELETE FROM feed_requests WHERE EXISTS (
+                     SELECT 1 FROM json_each(feeds) found JOIN subscriptions s
+                       ON s.source = json_extract(found.value, '$.url')
+                     WHERE s.user_id = feed_requests.user_id AND s.archived = 0)",
+                [],
+            )?;
         }
         // Following a feed someone else already did, or no longer following
         // one they still do, changes what a user sees without any item
@@ -1612,6 +1635,78 @@ impl Db {
         Ok(found.map(|(user, _)| user))
     }
 
+    /// Records that a user would like to follow one of `feeds`, found at
+    /// `url`. Asking again updates the request there is.
+    pub fn add_feed_request(
+        &self,
+        user: i64,
+        url: &str,
+        feeds: &[FoundFeed],
+        now: i64,
+    ) -> Result<Requested> {
+        let found = serde_json::to_string(feeds)?;
+        let follows = self
+            .conn
+            .prepare(
+                "SELECT 1 FROM subscriptions WHERE user_id = ?1 AND archived = 0
+                   AND source IN (SELECT json_extract(value, '$.url') FROM json_each(?2))",
+            )?
+            .exists(params![user, found])?;
+        if follows {
+            return Ok(Requested::Followed);
+        }
+        let others: u32 = self.conn.query_row(
+            "SELECT COUNT(*) FROM feed_requests WHERE user_id = ?1 AND url != ?2",
+            params![user, url],
+            |r| r.get(0),
+        )?;
+        if others >= MAX_FEED_REQUESTS {
+            return Ok(Requested::TooMany);
+        }
+        self.conn.execute(
+            "INSERT INTO feed_requests (user_id, url, feeds, requested) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (user_id, url) DO UPDATE SET feeds = excluded.feeds",
+            params![user, url, found, now],
+        )?;
+        let request = self
+            .feed_requests(Some(user))?
+            .into_iter()
+            .find(|r| r.url == url);
+        Ok(Requested::Added(
+            request.context("the request was just stored")?,
+        ))
+    }
+
+    /// The feed requests of `user`, or of everyone, oldest first.
+    pub fn feed_requests(&self, user: Option<i64>) -> Result<Vec<FeedRequest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT r.id, u.name, r.url, r.feeds, r.requested FROM feed_requests r
+             JOIN users u ON u.id = r.user_id
+             WHERE ?1 IS NULL OR u.id = ?1
+             ORDER BY r.requested, r.id",
+        )?;
+        let rows = stmt.query_map([user], |r| {
+            let feeds: String = r.get(3)?;
+            Ok(FeedRequest {
+                id: r.get(0)?,
+                user: r.get(1)?,
+                url: r.get(2)?,
+                feeds: serde_json::from_str(&feeds).unwrap_or_default(),
+                requested: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Returns false if there is no such request, or it isn't `user`'s, when
+    /// one is given.
+    pub fn remove_feed_request(&self, id: i64, user: Option<i64>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM feed_requests WHERE id = ?1 AND (?2 IS NULL OR user_id = ?2)",
+            params![id, user],
+        )? > 0)
+    }
+
     /// The devices of `user`, or of everyone.
     pub fn devices(&self, user: Option<i64>) -> Result<Vec<Device>> {
         let mut stmt = self.conn.prepare(
@@ -1829,6 +1924,16 @@ impl Column {
             Self::Position => "position",
         }
     }
+}
+
+/// What came of asking for a feed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Requested {
+    Added(FeedRequest),
+    /// The user follows it already.
+    Followed,
+    /// The user has [`MAX_FEED_REQUESTS`] already.
+    TooMany,
 }
 
 /// What came of changing a user's state for an item.
@@ -2861,6 +2966,32 @@ mod tests {
         let changes = sync(&db, chris, &mut c);
         assert!(changes.items.is_empty() && changes.removed.is_empty());
         assert_eq!(ids(&sync(&db, anna, &mut a)), [a1]);
+    }
+
+    #[test]
+    fn a_request_goes_away_with_its_feed() {
+        let (mut db, chris, anna) = two_users();
+        let feed = |url: &str| FoundFeed {
+            url: url.into(),
+            title: None,
+            format: "RSS".into(),
+        };
+        let both = [
+            feed("https://new.example/rss"),
+            feed("https://new.example/atom"),
+        ];
+        for user in [chris, anna] {
+            let added = db.add_feed_request(user, "https://new.example/", &both, 1);
+            assert!(matches!(added.unwrap(), Requested::Added(_)));
+        }
+        // Added for Chris alone: Anna is still waiting.
+        let text =
+            format!("{TWO_USERS}\n[users.chris.feeds.new]\nurl = \"https://new.example/atom\"\n");
+        db.sync(&config(&text)).unwrap();
+        assert!(db.feed_requests(Some(chris)).unwrap().is_empty());
+        assert_eq!(db.feed_requests(None).unwrap().len(), 1);
+        let again = db.add_feed_request(chris, "https://new.example/", &both, 1);
+        assert_eq!(again.unwrap(), Requested::Followed);
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod admin;
 mod api;
 mod config;
 mod db;
+mod discover;
 mod events;
 mod fetch;
 mod media;
@@ -82,6 +83,8 @@ pub struct AppState {
     media_fetches: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Tells clients connected to `GET /api/v1/events` about changes.
     events: events::Events,
+    /// Limits looking for the feeds people ask for, which can take a while.
+    request_slots: Semaphore,
 }
 
 impl AppState {
@@ -106,6 +109,7 @@ impl AppState {
             media_failures: Mutex::default(),
             media_fetches: Mutex::default(),
             events: events::Events::default(),
+            request_slots: Semaphore::const_new(2),
         })
     }
 

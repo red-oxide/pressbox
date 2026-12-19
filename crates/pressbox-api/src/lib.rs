@@ -456,6 +456,42 @@ pub struct Device {
     pub last_seen: Option<i64>,
 }
 
+/// Body for `POST /api/v1/feed-requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NewFeedRequest {
+    /// The address of a feed, or of a site that has one.
+    pub url: String,
+}
+
+/// A feed someone would like to follow. Feeds are declared in the server's
+/// configuration, so an app can only ask whoever keeps it. The request goes
+/// away once the user follows the feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FeedRequest {
+    pub id: i64,
+    /// Who asked.
+    pub user: String,
+    /// The address they gave.
+    pub url: String,
+    /// The feeds found there. Never empty; a site may offer several.
+    pub feeds: Vec<FoundFeed>,
+    /// When they asked (Unix seconds).
+    pub requested: i64,
+}
+
+/// A feed found at an address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FoundFeed {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `RSS`, `Atom` or `JSON Feed`.
+    pub format: String,
+}
+
 /// Optional body for approving a pairing. Only admins may name another
 /// user; by default the device goes to the approver's user.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
