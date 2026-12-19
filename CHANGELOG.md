@@ -69,6 +69,9 @@ own releases.
   address to change them to, and feeds that are gone (HTTP 410), which are now
   only tried once a day. The API has the new address as a feed's `moved_to`.
 
+- An item with no id, link or title keeps the id it is first given. It got a
+  random one on every fetch, so it kept coming back as a new unread item.
+
 - `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
   `pressbox.toml`, and the OPML commands read standard input with `-`.
 
@@ -109,6 +112,9 @@ own releases.
   already did for the terminal client.
 
 ### Project
+
+- The parsers for feeds, chapters and transcripts are fuzzed every night, and on
+  pull requests that touch them (`just fuzz`).
 
 - `just demo` (`demo/demo.py`) runs pressboxd against made-up feeds (news, a
   blog and a podcast with chapters and a transcript), with a throwaway database

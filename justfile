@@ -39,6 +39,16 @@ openapi:
 coverage *args:
     {{ cargo }} tarpaulin --workspace --engine llvm --fail-under 95 --target-dir target/tarpaulin --output-dir target/coverage {{ args }}
 
+# cargo-fuzz wants a nightly compiler for the flags it passes;
+# RUSTC_BOOTSTRAP has the stable one, which builds pressboxd, take them. What
+# it finds is in fuzz/artifacts: `cargo fuzz fmt TARGET FILE` shows it, and it
+# becomes a regression test once fixed.
+# Fuzz what is parsed from feeds: feed, fields, chapters or transcript
+fuzz target="feed" seconds="60":
+    fuzz/seeds.sh
+    cp Cargo.lock fuzz/Cargo.lock
+    {{ if env("IN_NIX_SHELL", "") == "" { "nix develop .#fuzz --command " } else { "" } }}env RUSTC_BOOTSTRAP=1 cargo fuzz run {{ target }} -- -max_total_time={{ seconds }} -max_len=65536 -timeout=10 -rss_limit_mb=2048
+
 # Check advisories, licenses, duplicate crates and sources
 deny:
     {{ cargo }} deny check

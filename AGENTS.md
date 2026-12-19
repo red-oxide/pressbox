@@ -21,6 +21,10 @@ Instructions for coding agents working in this repository. The README and
   files (`.github/workflows/image.yml`), and a test parses `pressbox.toml`.
 - `nix/`: flake parts (packages, container image, checks, dev shell), loaded
   through devfmt's `mkFlake` and `importTree`
+- `fuzz/`: cargo-fuzz targets for what is parsed from other people's servers. They
+  build `parse.rs`, `media.rs` and `sanitize.rs` from `crates/pressboxd/src` by
+  themselves, so those may only use each other and crates named in
+  `fuzz/Cargo.toml`.
 - `site/`: the website (pressbox.red-oxide.org), Zola with the rivet theme as a
   submodule. Its guide is written for the site; its reference pages render
   `docs/*.md` from GitHub, so `docs/` stays the only copy. `just site-serve`
@@ -36,6 +40,8 @@ the dev shell.
 - `just build`, `just test`, `just lint` (Clippy, warnings are errors)
 - `just fmt` to format; `just fmt-check` to check without writing
 - `just coverage`: fails below 95% line coverage per file
+- `just fuzz TARGET SECONDS`: fuzzes the parsers (`feed`, `fields`, `chapters`,
+  `transcript`); needs the `fuzz` dev shell (`nix develop .#fuzz`)
 - `just deny`: advisories, licenses, duplicate crates
 - `just openapi`: regenerates `docs/openapi.json` (a test fails when it's stale)
 - `just check`: `nix flake check` (builds, module checks, NixOS VM test, REUSE
@@ -54,6 +60,8 @@ the dev shell.
 - **Coverage.** New code comes with tests that keep each file at or above 95%.
   Only mark code `#[cfg(not(tarpaulin_include))]` when it genuinely can't be
   tested, with a comment saying why.
+- **Parsing.** Whatever a feed's server sends, parsing it may not panic. A panic
+  the fuzzer finds becomes a regression test with its fix.
 - **The HTTP API is a contract.** pressbox-darwin, pressbox-android, the clients
   here and the Birdland bar all depend on `/api/v1`. Additive changes are fine;
   anything incompatible needs a new API version and a discussion first.

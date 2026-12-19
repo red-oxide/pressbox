@@ -29,8 +29,9 @@ use tracing::{info, warn};
 
 use crate::{
     AppState,
-    db::{self, FetchResult, FetchTarget, NewItem},
-    media, sanitize,
+    db::{FetchResult, FetchTarget},
+    parse::{ParsedFeed, RawItem, parse_raw},
+    sanitize,
 };
 
 const MAX_BODY: usize = 20 * 1024 * 1024;
@@ -738,6 +739,18 @@ pub fn extract(html: &str, url: &str) -> Option<String> {
     Some(sanitize::html(&article.content, Some(url))).filter(|a| !a.trim().is_empty())
 }
 
+impl From<ParsedFeed> for FetchResult {
+    fn from(feed: ParsedFeed) -> Self {
+        Self {
+            title: feed.title,
+            site_url: feed.site_url,
+            image: feed.image,
+            medium: feed.medium,
+            ..Self::default()
+        }
+    }
+}
+
 enum Polled {
     Fresh {
         result: Box<FetchResult>,
@@ -860,12 +873,15 @@ async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<
     let body = read_limited(resp, MAX_BODY, "feed").await?;
     // Parsing a large feed takes a while; keep it off the runtime threads.
     let uri = target.url.clone();
-    let (mut result, items) = tokio::task::spawn_blocking(move || parse_raw(&body, Some(&uri)))
+    let (feed, items) = tokio::task::spawn_blocking(move || parse_raw(&body, Some(&uri)))
         .await?
         .map_err(|e| format!("{e:#}"))?;
-    result.etag = etag;
-    result.last_modified = last_modified;
-    result.moved_to = moved_to;
+    let result = FetchResult {
+        etag,
+        last_modified,
+        moved_to,
+        ..feed.into()
+    };
     Ok(Polled::Fresh {
         result: Box::new(result),
         items,
@@ -873,292 +889,9 @@ async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<
     })
 }
 
-/// An entry as the feed sent it, not yet sanitized.
-#[derive(Debug, Clone)]
-pub struct RawItem {
-    pub guid: String,
-    title: Option<String>,
-    /// Whether the feed wrote the title as text or HTML.
-    title_markup: sanitize::Markup,
-    url: Option<String>,
-    author: Option<String>,
-    summary: Option<String>,
-    content: Option<String>,
-    pub published: Option<i64>,
-    /// What relative links resolve against.
-    base: String,
-    /// Already checked: URLs are absolute `http(s)` and text is plain.
-    media: Option<pressbox_api::Media>,
-}
-
-impl RawItem {
-    /// Identifies the entry's text as sent: equal digests mean sanitizing
-    /// would give what is already stored.
-    pub fn digest(&self) -> String {
-        let published = self.published.map(|p| p.to_string());
-        let media = db::media_json(self.media.as_ref());
-        let mut fields = vec![
-            Some(self.guid.as_str()),
-            self.title.as_deref(),
-            self.url.as_deref(),
-            self.author.as_deref(),
-            self.summary.as_deref(),
-            self.content.as_deref(),
-            published.as_deref(),
-            Some(self.base.as_str()),
-            Some(sanitize::VERSION),
-        ];
-        // Only when there is some, so items without media keep the digests
-        // stored before pressbox knew about media.
-        if media.is_some() {
-            fields.push(media.as_deref());
-        }
-        db::hash_fields(&fields)
-    }
-
-    pub fn sanitize(self) -> NewItem {
-        let base = (!self.base.is_empty()).then_some(self.base.as_str());
-        NewItem {
-            title: self
-                .title
-                .map(|t| sanitize::title(&t, self.title_markup))
-                .filter(|t| !t.is_empty())
-                .or_else(|| self.url.clone())
-                .unwrap_or_else(|| "(untitled)".to_owned()),
-            summary: self.summary.map(|s| sanitize::html(&s, base)),
-            content: self.content.map(|c| sanitize::html(&c, base)),
-            guid: self.guid,
-            url: self.url,
-            author: self.author,
-            published: self.published,
-            media: self.media,
-        }
-    }
-}
-
-/// Parses RSS, Atom or JSON Feed into feed metadata and sanitized items.
-#[cfg(test)]
-pub fn parse(body: &[u8], uri: Option<&str>) -> Result<(FetchResult, Vec<NewItem>)> {
-    let (result, items) = parse_raw(body, uri)?;
-    Ok((result, items.into_iter().map(RawItem::sanitize).collect()))
-}
-
-/// Parses RSS, Atom or JSON Feed into feed metadata and unsanitized items.
-pub fn parse_raw(body: &[u8], uri: Option<&str>) -> Result<(FetchResult, Vec<RawItem>)> {
-    let feed = feed_rs::parser::Builder::new()
-        .base_uri(uri)
-        .build()
-        .parse(body)?;
-    let feed_url = uri.unwrap_or_default();
-    let feed_type = &feed.feed_type;
-    let plain = sanitize::Markup::Text;
-    // RSS media tags, by item (feed-rs keeps the feed's order). If the
-    // counts differ the two parsers disagree about the items; skip theirs,
-    // but keep the channel's artwork and medium.
-    let (image, medium, mut rss_items) = match media::rss(body, feed_url) {
-        Some(m) => {
-            let items = Some(m.items).filter(|items| items.len() == feed.entries.len());
-            (m.image, m.medium, items.unwrap_or_default().into_iter())
-        }
-        None => (None, None, Vec::new().into_iter()),
-    };
-    let items = feed
-        .entries
-        .into_iter()
-        .map(|e| {
-            // Clients hand this to a browser (`xdg-open`, `open`), so, like
-            // media URLs, only `http(s)` gets through.
-            let url = alternate(&e.links)
-                .or_else(|| e.links.first())
-                .and_then(|l| media::http_url(&l.href, feed_url));
-            let media = match rss_items.next() {
-                Some(m) => m,
-                None => media::from_links(&e.links, feed_url),
-            };
-            RawItem {
-                media,
-                base: sanitize::base_url(url.as_deref(), feed_url),
-                guid: e.id,
-                title_markup: e.title.as_ref().map_or(plain, |t| markup(feed_type, t)),
-                title: e.title.map(|t| t.content),
-                author: e.authors.into_iter().find_map(|p| p.name),
-                summary: e.summary.map(|s| s.content),
-                content: e.content.and_then(|c| c.body),
-                published: e.published.or(e.updated).map(|d| d.timestamp()),
-                url,
-            }
-        })
-        .collect();
-    let image = image.or_else(|| {
-        let logo = feed.logo.or(feed.icon)?;
-        media::http_url(&logo.uri, feed_url)
-    });
-    let result = FetchResult {
-        title: feed
-            .title
-            .map(|t| sanitize::title(&t.content, markup(feed_type, &t))),
-        site_url: alternate(&feed.links).and_then(|l| media::http_url(&l.href, feed_url)),
-        image,
-        medium,
-        ..Default::default()
-    };
-    Ok((result, items))
-}
-
-/// How a title is written. Atom says (`type`), JSON Feed titles are plain
-/// text, and RSS leaves it open.
-fn markup(feed_type: &feed_rs::model::FeedType, title: &feed_rs::model::Text) -> sanitize::Markup {
-    use feed_rs::model::FeedType;
-    match feed_type {
-        FeedType::Atom => match title.content_type.subty().as_str() {
-            "html" | "xhtml" => sanitize::Markup::Html,
-            _ => sanitize::Markup::Text,
-        },
-        FeedType::JSON => sanitize::Markup::Text,
-        FeedType::RSS0 | FeedType::RSS1 | FeedType::RSS2 => sanitize::Markup::Unknown,
-    }
-}
-
-/// The link to the page itself: `rel="alternate"`, or no `rel` at all.
-fn alternate(links: &[feed_rs::model::Link]) -> Option<&feed_rs::model::Link> {
-    links
-        .iter()
-        .find(|l| l.rel.as_deref().is_none_or(|r| r == "alternate"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_rss() {
-        let rss = br#"<?xml version="1.0"?>
-            <rss version="2.0"><channel>
-              <title> Example </title><link>https://example.com/</link>
-              <item>
-                <title>First</title><link>https://example.com/1</link>
-                <guid>urn:1</guid><description>&lt;p&gt;Hi&lt;/p&gt;</description>
-                <pubDate>Tue, 03 Nov 2026 10:00:00 GMT</pubDate>
-              </item>
-              <item><link>https://example.com/2</link><guid>urn:2</guid></item>
-            </channel></rss>"#;
-        let (meta, items) = parse(rss, None).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("Example"));
-        assert_eq!(meta.site_url.as_deref(), Some("https://example.com/"));
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].guid, "urn:1");
-        assert_eq!(items[0].summary.as_deref(), Some("<p>Hi</p>"));
-        assert_eq!(items[0].published, Some(1_793_700_000));
-        assert_eq!(
-            items[1].title, "https://example.com/2",
-            "untitled uses the link"
-        );
-        assert_eq!(items[1].published, None);
-    }
-
-    #[test]
-    fn parses_atom() {
-        let atom = br#"<?xml version="1.0" encoding="utf-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <title>Atom</title><id>urn:feed</id><updated>2026-11-01T00:00:00Z</updated>
-              <link rel="self" href="https://example.com/atom.xml"/>
-              <link href="https://example.com/"/>
-              <entry>
-                <title>Post</title><id>urn:post</id>
-                <link rel="alternate" href="https://example.com/post"/>
-                <updated>2026-11-01T00:00:00Z</updated>
-                <author><name>Chris</name></author>
-                <content type="html">&lt;b&gt;body&lt;/b&gt;</content>
-              </entry>
-            </feed>"#;
-        let (meta, items) = parse(atom, None).unwrap();
-        assert_eq!(meta.site_url.as_deref(), Some("https://example.com/"));
-        assert_eq!(items[0].url.as_deref(), Some("https://example.com/post"));
-        assert_eq!(items[0].author.as_deref(), Some("Chris"));
-        assert_eq!(items[0].content.as_deref(), Some("<b>body</b>"));
-        assert_eq!(items[0].published, Some(1_793_491_200));
-    }
-
-    #[test]
-    fn sanitizes_entries() {
-        let rss = br#"<?xml version="1.0"?>
-            <rss version="2.0"><channel><title>T &amp;amp; &lt;b&gt;x&lt;/b&gt;</title>
-              <item><title>A &lt;b&gt;bold&lt;/b&gt; title</title>
-                <link>https://example.com/posts/1</link><guid>g</guid>
-                <description>&lt;p&gt;hi&lt;script&gt;bad()&lt;/script&gt;
-                  &lt;a href="../2"&gt;next&lt;/a&gt;
-                  &lt;img src="https://t.example/p.gif" width="1" height="1"&gt;&lt;/p&gt;</description>
-              </item>
-            </channel></rss>"#;
-        let (meta, items) = parse(rss, Some("https://example.com/feed.xml")).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("T & x"));
-        assert_eq!(items[0].title, "A bold title", "titles are plain text");
-        let summary = items[0].summary.as_deref().unwrap();
-        assert!(
-            !summary.contains("script") && !summary.contains("p.gif"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains(r#"href="https://example.com/2""#),
-            "{summary}"
-        );
-    }
-
-    #[test]
-    fn titles_follow_what_the_feed_says_they_are() {
-        let rss = br#"<rss version="2.0"><channel><title>Vec&lt;T&gt; weekly</title>
-              <item><title>Why Vec&lt;T&gt; beats &lt;i&gt;lists&lt;/i&gt;</title><guid>1</guid></item>
-              <item><title>When a &lt; b and c &gt; d</title><guid>2</guid></item>
-            </channel></rss>"#;
-        let (meta, items) = parse(rss, None).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("Vec<T> weekly"));
-        assert_eq!(items[0].title, "Why Vec<T> beats lists");
-        assert_eq!(items[1].title, "When a < b and c > d");
-
-        let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom">
-              <title type="html">&lt;b&gt;Bold&lt;/b&gt; news</title><id>urn:f</id>
-              <entry><title>Plain &lt;b&gt; tag</title><id>urn:1</id></entry>
-              <entry><title type="html">An &lt;x-tag&gt;odd&lt;/x-tag&gt; one</title><id>urn:2</id></entry>
-              <entry><title type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml">X <em>html</em></div></title><id>urn:3</id></entry>
-            </feed>"#;
-        let (meta, items) = parse(atom, None).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("Bold news"));
-        assert_eq!(items[0].title, "Plain <b> tag", "text is kept as written");
-        assert_eq!(items[1].title, "An odd one", "HTML loses every tag");
-        assert_eq!(items[2].title, "X html");
-
-        let json = br#"{"version": "https://jsonfeed.org/version/1.1", "title": "J <b>",
-            "items": [{"id": "1", "title": "Option<i> &amp; more"}]}"#;
-        let (meta, items) = parse(json, None).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("J <b>"));
-        assert_eq!(items[0].title, "Option<i> &amp; more");
-    }
-
-    #[test]
-    fn links_are_http_or_dropped() {
-        let rss = br#"<rss version="2.0"><channel><title>T</title>
-              <link>javascript:alert(2)</link>
-              <item><title>a</title><link>javascript:alert(1)</link><guid>1</guid></item>
-              <item><title>b</title><link>file:///etc/passwd</link><guid>2</guid></item>
-              <item><title>c</title><link>/posts/3</link><guid>3</guid></item>
-              <item><title>d</title><link>HTTPS://Example.com/4</link><guid>4</guid></item>
-              <item><link>ftp://example.com/5</link><guid>5</guid></item>
-            </channel></rss>"#;
-        let (meta, items) = parse(rss, Some("https://example.com/feed.xml")).unwrap();
-        assert_eq!(meta.site_url, None);
-        let urls: Vec<_> = items.iter().map(|i| i.url.as_deref()).collect();
-        assert_eq!(
-            urls,
-            [
-                None,
-                None,
-                Some("https://example.com/posts/3"),
-                Some("https://example.com/4"),
-                None
-            ]
-        );
-        assert_eq!(items[4].title, "(untitled)", "a dropped link is no title");
-    }
 
     #[test]
     fn schedules_successes_and_backs_off_failures() {
@@ -1224,47 +957,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_json_feed_and_rss1() {
-        let json = br#"{
-            "version": "https://jsonfeed.org/version/1.1",
-            "title": "JSON blog",
-            "home_page_url": "https://example.org/",
-            "items": [{
-                "id": "j1",
-                "url": "https://example.org/posts/1",
-                "title": "Hello JSON",
-                "content_html": "<p>Body<script>x()</script></p>",
-                "date_published": "2026-11-01T00:00:00Z",
-                "authors": [{ "name": "Ana" }]
-            }]
-        }"#;
-        let (meta, items) = parse(json, Some("https://example.org/feed.json")).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("JSON blog"));
-        assert_eq!(items[0].guid, "j1");
-        assert_eq!(items[0].url.as_deref(), Some("https://example.org/posts/1"));
-        assert_eq!(items[0].author.as_deref(), Some("Ana"));
-        assert_eq!(
-            items[0].content.as_deref(),
-            Some("<p>Body</p>"),
-            "sanitized"
-        );
-        assert_eq!(items[0].published, Some(1_793_491_200));
-
-        let rdf = br#"<?xml version="1.0"?>
-            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-                     xmlns="http://purl.org/rss/1.0/">
-              <channel rdf:about="https://example.net/"><title>RSS 1.0</title>
-                <link>https://example.net/</link></channel>
-              <item rdf:about="https://example.net/a"><title>RDF item</title>
-                <link>https://example.net/a</link></item>
-            </rdf:RDF>"#;
-        let (meta, items) = parse(rdf, None).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("RSS 1.0"));
-        assert_eq!(items[0].title, "RDF item");
-        assert_eq!(items[0].url.as_deref(), Some("https://example.net/a"));
-    }
-
-    #[test]
     fn stores_and_skips_by_source_digest() {
         const FEED: &str = "https://example.com/feed.xml";
         let rss = |second: &str| {
@@ -1296,21 +988,30 @@ mod tests {
 
         let (result, items) = parse_raw(rss("Second").as_bytes(), Some(FEED)).unwrap();
         let expected = digests(&items);
-        assert_eq!(store(&state, FEED, 0, None, items, &result).unwrap(), 2);
+        assert_eq!(
+            store(&state, FEED, 0, None, items, &result.clone().into()).unwrap(),
+            2
+        );
         assert_eq!(state.reader().source_digests(FEED).unwrap(), expected);
         assert_eq!(titles(), ["First", "Second"]);
 
         // Unchanged entries match what is stored, so `store` skips them.
         let (result, items) = parse_raw(rss("Second").as_bytes(), Some(FEED)).unwrap();
         assert_eq!(digests(&items), expected);
-        assert_eq!(store(&state, FEED, 0, None, items, &result).unwrap(), 0);
+        assert_eq!(
+            store(&state, FEED, 0, None, items, &result.clone().into()).unwrap(),
+            0
+        );
 
         // A changed one is sanitized and stored.
         let (result, items) =
             parse_raw(rss("Second &lt;b&gt;edit&lt;/b&gt;").as_bytes(), Some(FEED)).unwrap();
         let changed = digests(&items);
         assert_ne!(changed["urn:2"], expected["urn:2"]);
-        assert_eq!(store(&state, FEED, 0, None, items, &result).unwrap(), 0);
+        assert_eq!(
+            store(&state, FEED, 0, None, items, &result.clone().into()).unwrap(),
+            0
+        );
         assert_eq!(titles(), ["First", "Second edit"]);
         assert_eq!(state.reader().source_digests(FEED).unwrap(), changed);
     }
@@ -1345,7 +1046,7 @@ mod tests {
         };
         let fetch = |state: &AppState, body: String| {
             let (result, items) = parse_raw(body.as_bytes(), Some(FEED)).unwrap();
-            store(state, FEED, 0, None, items, &result).unwrap()
+            store(state, FEED, 0, None, items, &result.clone().into()).unwrap()
         };
 
         // Everything fits: all six are stored, and the oldest is starred.
@@ -1973,7 +1674,7 @@ mod tests {
 
         // Can't store an article: logged, and left to try again.
         let state = local_state(addr);
-        let post = NewItem {
+        let post = crate::parse::NewItem {
             guid: "p".into(),
             title: "Post".into(),
             url: Some(format!("http://{addr}/post")),
@@ -2022,15 +1723,6 @@ mod tests {
     }
 
     #[test]
-    fn untitled_entries_fall_back() {
-        let rss = br#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>
-              <item><guid>a</guid><title>  </title></item>
-            </channel></rss>"#;
-        let (_, items) = parse(rss, None).unwrap();
-        assert_eq!(items[0].title, "(untitled)");
-    }
-
-    #[test]
     fn reads_podcast_media() {
         const FEED: &str = "https://pod.example/feed.xml";
         let rss = br#"<?xml version="1.0"?>
@@ -2054,7 +1746,7 @@ mod tests {
         // Media is part of the digest, but only when there is some: items
         // without keep the digests stored before pressbox read media.
         let post = &items[1];
-        let old = db::hash_fields(&[
+        let old = crate::parse::hash_fields(&[
             Some("p1"),
             Some("Post"),
             None,
@@ -2076,7 +1768,7 @@ mod tests {
             .unwrap();
         let user = db.only_user().unwrap().unwrap().id;
         let state = AppState::new(db, None, 100).unwrap();
-        store(&state, FEED, 0, None, items, &meta).unwrap();
+        store(&state, FEED, 0, None, items, &meta.clone().into()).unwrap();
         let feed = &state.reader().feeds(user).unwrap()[0];
         assert_eq!(
             (feed.image.as_deref(), feed.medium.as_deref()),
@@ -2092,31 +1784,9 @@ mod tests {
         // A media change alone is stored.
         let changed = String::from_utf8_lossy(rss).replace("10:00", "11:00");
         let (meta, items) = parse_raw(changed.as_bytes(), Some(FEED)).unwrap();
-        store(&state, FEED, 0, None, items, &meta).unwrap();
+        store(&state, FEED, 0, None, items, &meta.clone().into()).unwrap();
         let item = state.reader().item(user, ep.id).unwrap().unwrap();
         assert_eq!(item.media.unwrap().duration, Some(660));
-    }
-
-    #[test]
-    fn reads_atom_enclosures_and_logos() {
-        let atom = br#"<?xml version="1.0" encoding="utf-8"?>
-            <feed xmlns="http://www.w3.org/2005/Atom">
-              <title>Atom pod</title><id>urn:f</id><updated>2026-11-01T00:00:00Z</updated>
-              <logo>/logo.png</logo>
-              <entry><title>Ep</title><id>urn:e</id><updated>2026-11-01T00:00:00Z</updated>
-                <link rel="enclosure" type="audio/ogg" length="7" href="/e.ogg"/></entry>
-            </feed>"#;
-        let (meta, items) = parse_raw(atom, Some("https://a.example/feed")).unwrap();
-        assert_eq!(meta.image.as_deref(), Some("https://a.example/logo.png"));
-        assert_eq!(meta.medium, None);
-        let media = items[0].media.clone().unwrap();
-        assert_eq!(media.enclosures[0].url, "https://a.example/e.ogg");
-        assert_eq!(media.enclosures[0].mime.as_deref(), Some("audio/ogg"));
-    }
-
-    #[test]
-    fn rejects_garbage() {
-        assert!(parse(b"<html>not a feed</html>", None).is_err());
     }
 
     #[test]

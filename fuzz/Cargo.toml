@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# Fuzzing what pressboxd parses from other people's servers; see `just fuzz`.
+# Not in the workspace: only cargo-fuzz can link these. It has no lock of its
+# own either: `just fuzz` starts from the workspace's, so the parsers tested are
+# the ones pressboxd ships.
+
+[package]
+description  = "Fuzz targets for pressboxd"
+edition      = "2024"
+license      = "GPL-3.0-only"
+name         = "pressbox-fuzz"
+publish      = false
+rust-version = "1.89"
+version      = "0.0.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+# As in crates/pressboxd/Cargo.toml.
+[dependencies]
+ammonia       = "4.2.4"
+anyhow        = "1.0.104"
+feed-rs       = "3.0.0"
+libfuzzer-sys = "0.4"
+pressbox-api  = { path = "../crates/pressbox-api" }
+regex         = "1.13.1"
+roxmltree     = "0.21.2"
+serde         = { version = "1.0.229", features = ["derive"] }
+serde_json    = "1.0.154"
+sha2          = "0.11.1"
+url           = "2.5.8"
+
+[[bin]]
+bench = false
+doc   = false
+name  = "feed"
+path  = "targets/feed.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "chapters"
+path  = "targets/chapters.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "transcript"
+path  = "targets/transcript.rs"
+test  = false
+
+[[bin]]
+bench = false
+doc   = false
+name  = "fields"
+path  = "targets/fields.rs"
+test  = false
