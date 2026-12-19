@@ -705,7 +705,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Marks read every item a list shows, however many pages it has, or with\n`from` only that item and the older ones after it.",
+        "summary": "Marks read every item a list shows, however many pages it has, or with\n`from` only that item and the older ones after it. Items marked unread after\n`at` stay unread.",
         "operationId": "markItemsRead",
         "requestBody": {
           "content": {
@@ -2354,6 +2354,14 @@
           {
             "type": "object",
             "properties": {
+              "at": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "When the user did this (Unix seconds); now if unset. Items marked\nunread later stay unread. For a client that was offline."
+              },
               "from": {
                 "type": [
                   "integer",

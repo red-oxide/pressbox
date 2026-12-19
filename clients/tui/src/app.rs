@@ -1183,6 +1183,7 @@ impl App {
                 ..self.query(None)
             },
             from: Some(from),
+            at: None,
         })?;
         // Left in the list, as `m` leaves them, until the next reload.
         for item in &mut self.items[self.item_row..] {

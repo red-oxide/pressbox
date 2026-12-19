@@ -40,7 +40,7 @@ seconds.
 | GET | `/api/v1/queue` | | `{items}` |
 | PUT | `/api/v1/queue` | `{"ids": [id]}`, optional `at` | `{items}`; 400 over 500 |
 | POST | `/api/v1/feeds/{id}/read-all` | | `{"updated": n}` |
-| POST | `/api/v1/items/read-all` | the list's filters, optional `from` item id | `{"updated": n}` |
+| POST | `/api/v1/items/read-all` | the list's filters, optional `from` item id and `at` | `{"updated": n}` |
 | POST | `/api/v1/refresh` | | 202 |
 | GET | `/api/v1/pairings` | | `[{code, name, requested}]`; 403 unless admin |
 | POST | `/api/v1/pairings/{code}/approve` | optional `{"user": str}` (admins only) | `{name, user}` |
@@ -111,7 +111,8 @@ the lists again, drop what isn't in them, and go on from `next`. Feeds, their un
 counts and their errors still come from `GET /api/v1/feeds`.
 
 Read, starred, position and queue writes can say when the user made the change,
-in `at`. One older than what the server has is ignored, though still answered as
+in `at`, and so can marking a list read (`items/read-all`), which then leaves
+items marked unread since alone. One older than what the server has is ignored, though still answered as
 if it was done, so a client coming back online can send everything it kept
 without undoing newer changes from elsewhere. Read, starred and position each
 have their own time, and on a tie the later write wins. Without `at` a change is
