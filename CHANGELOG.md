@@ -20,6 +20,18 @@ own releases.
 
 ## [Unreleased]
 
+### Upgrading
+
+- Flakes using pressbox should drop any `pressbox.inputs.*.follows`: its inputs
+  are pinned with tack now, so there is nothing to follow (see Project).
+
+- Articles, chapters and transcripts on the server's own addresses, public ones
+  included, are no longer fetched. If a feed links to pages on the same machine,
+  set `fetchPrivateAddresses = true`.
+
+- Listing or denying pairing requests over the API takes an admin. Everyone can
+  still approve a code they know, and `pressboxctl` works as before.
+
 ### Docs
 
 - How to restore a backup, in `docs/server.md`: stopping the service, swapping
@@ -92,9 +104,8 @@ own releases.
   path, such as `lib.getExe pkgs.mpv`.
 
 - Nix inputs are pinned with [tack](https://github.com/manic-systems/tack) in
-  `.tack/` instead of flake inputs, and `flake.lock` is gone. Flakes using
-  pressbox should drop any `pressbox.inputs.*.follows`; pressbox builds with its
-  own nixpkgs, which the red-oxide Cachix cache has builds for. A daily
+  `.tack/` instead of flake inputs, and `flake.lock` is gone. pressbox builds
+  with its own nixpkgs, which the red-oxide Cachix cache has builds for. A daily
   `update-pins` workflow (`tack update`) replaces `update-flake-lock`.
 
 ### Security
