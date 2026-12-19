@@ -142,6 +142,21 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
             writeln!(out, "users:            {}", s.users)?;
             writeln!(out, "devices:          {}", s.devices)?;
             writeln!(out, "pending pairings: {}", s.pending_pairings)?;
+            if !s.moved_feeds.is_empty() {
+                writeln!(
+                    out,
+                    "\nmoved feeds (change their url in the configuration):"
+                )?;
+                for feed in s.moved_feeds {
+                    writeln!(out, "  {}\n    -> {}", feed.url, feed.moved_to)?;
+                }
+            }
+            if !s.gone_feeds.is_empty() {
+                writeln!(out, "\ngone feeds (remove them from the configuration):")?;
+                for url in s.gone_feeds {
+                    writeln!(out, "  {url}")?;
+                }
+            }
         }
         Command::Users => {
             let users: Vec<UserInfo> = ctl.json("GET", "/admin/users", None::<()>)?;
@@ -849,7 +864,7 @@ mod tests {
             vec![
                 (
                     200,
-                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1}"#,
+                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1,"moved_feeds":[{"url":"http://a.example/rss","moved_to":"https://a.example/feed"}],"gone_feeds":["https://b.example/"]}"#,
                 ),
                 (
                     200,
@@ -869,7 +884,14 @@ mod tests {
              items:            3400\n\
              users:            2\n\
              devices:          3\n\
-             pending pairings: 1\n"
+             pending pairings: 1\n\
+             \n\
+             moved feeds (change their url in the configuration):\n  \
+             http://a.example/rss\n    \
+             -> https://a.example/feed\n\
+             \n\
+             gone feeds (remove them from the configuration):\n  \
+             https://b.example/\n"
         );
         let users = socket.run(&["users"]).unwrap();
         assert_eq!(

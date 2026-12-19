@@ -29,9 +29,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pressbox_api::{
-    ApproveRequest, Approved, Chapters, ErrorResponse, Feed, Flag, Item, ItemPage, ItemQuery,
-    MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart, PendingPairing, Position,
-    Queue, QueueOrder, Transcript, Updated, Version,
+    ApproveRequest, Approved, Changes, ChangesQuery, Chapters, Device, ErrorResponse, Feed, Flag,
+    Item, ItemPage, ItemQuery, MarkRead, Me, PairApproved, PairPending, PairRequest, PairStart,
+    PendingPairing, Position, Queue, QueueOrder, Transcript, Updated, Version,
 };
 use tower_http::compression::CompressionLayer;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -53,6 +53,7 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(feeds))
         .routes(routes!(read_all))
         .routes(routes!(items))
+        .routes(routes!(changes))
         .routes(routes!(mark_read))
         .routes(routes!(item))
         .routes(routes!(set_read))
@@ -63,6 +64,8 @@ pub fn authenticated_routes() -> ApiRouter {
         .routes(routes!(queue, set_queue))
         .routes(routes!(refresh))
         .routes(routes!(me, unpair))
+        .routes(routes!(devices))
+        .routes(routes!(revoke_device))
         .routes(routes!(pairings_as))
         .routes(routes!(approve))
         .routes(routes!(deny_as))
@@ -102,6 +105,7 @@ pub mod tag {
     pub const ITEMS: &str = "items";
     pub const PODCASTS: &str = "podcasts";
     pub const PAIRING: &str = "pairing";
+    pub const DEVICES: &str = "devices";
     pub const SERVER: &str = "server";
 }
 
@@ -266,9 +270,48 @@ async fn unpair(
         "the static token is not a device; remove it from the configuration",
     ))?;
     let name = device.clone();
-    let removed = state.write(move |db| db.remove_device(&name)).await?;
+    let removed = state.write(move |db| db.remove_device(&name, None)).await?;
     if removed {
         tracing::info!("device {device:?} of {} signed out", user.name);
+    }
+    found(removed)
+}
+
+/// Where the user is signed in. Admins see everyone's devices.
+#[utoipa::path(
+    get, path = "/devices", operation_id = "listDevices", tag = tag::DEVICES,
+    responses((status = 200, body = Vec<Device>)),
+)]
+async fn devices(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+) -> ApiResult<Json<Vec<Device>>> {
+    let whose = (!user.admin).then_some(user.id);
+    Ok(Json(state.read(move |db| db.devices(whose)).await?))
+}
+
+/// Signs a device out by revoking its token: one of the user's own, or, for
+/// admins, anyone's.
+#[utoipa::path(
+    delete, path = "/devices/{name}", operation_id = "revokeDevice", tag = tag::DEVICES,
+    params(("name" = String, Path, description = "The device's `name`")),
+    responses(
+        (status = 204, description = "The device's token is revoked"),
+        (status = 404, description = "No such device, or not this user's", body = ErrorResponse),
+    ),
+)]
+async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    let whose = (!user.admin).then_some(user.id);
+    let device = name.clone();
+    let removed = state
+        .write(move |db| db.remove_device(&device, whose))
+        .await?;
+    if removed {
+        tracing::info!("{} revoked device {name:?}", user.name);
     }
     found(removed)
 }
@@ -347,7 +390,40 @@ async fn item(
         .ok_or(ApiError::NotFound)
 }
 
-/// Marks an item read or unread. Marking it read takes it out of Up Next.
+/// When a change a client sends was made: now, unless it says earlier. A
+/// clock running ahead can't make a change outlast the ones after it.
+fn changed_at(at: Option<i64>) -> i64 {
+    at.unwrap_or(i64::MAX).min(now())
+}
+
+/// What changed since an earlier call: new, updated and removed items, read,
+/// starred and position changes, and Up Next. Start with no `since`, then
+/// fetch the lists, then keep asking with the `next` of the last answer.
+#[utoipa::path(
+    get, path = "/changes", operation_id = "listChanges", tag = tag::ITEMS,
+    params(ChangesQuery),
+    responses(
+        (status = 200, body = Changes),
+        (status = 400, description = "A malformed `since`", body = ErrorResponse),
+    ),
+)]
+async fn changes(
+    State(state): State<Arc<AppState>>,
+    Extension(user): User,
+    Query(query): Query<ChangesQuery>,
+) -> ApiResult<Json<Changes>> {
+    let changes = state
+        .read(move |db| db.changes(user.id, query.since.as_deref(), query.limit, now()))
+        .await;
+    match changes {
+        Ok(changes) => Ok(Json(changes)),
+        Err(e) if e.is::<BadCursor>() => Err(ApiError::BadRequest("invalid since")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Marks an item read or unread. Marking it read takes it out of Up Next. A
+/// change older than the one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/read", operation_id = "setRead", tag = tag::ITEMS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Flag,
@@ -364,12 +440,12 @@ async fn set_read(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_read(user.id, id, flag.value))
+            .write(move |db| db.set_read(user.id, id, flag.value, changed_at(flag.at)))
             .await?,
     )
 }
 
-/// Stars or unstars an item.
+/// Stars or unstars an item. A change older than the one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/starred", operation_id = "setStarred", tag = tag::ITEMS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Flag,
@@ -386,12 +462,13 @@ async fn set_starred(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_starred(user.id, id, flag.value))
+            .write(move |db| db.set_starred(user.id, id, flag.value, changed_at(flag.at)))
             .await?,
     )
 }
 
-/// Saves where the user stopped playing an episode. The last write wins.
+/// Saves where the user stopped playing an episode. A position older than the
+/// one stored is ignored.
 #[utoipa::path(
     put, path = "/items/{id}/position", operation_id = "setPosition", tag = tag::PODCASTS,
     params(("id" = i64, Path, description = "The item's `id`")), request_body = Position,
@@ -408,7 +485,7 @@ async fn set_position(
 ) -> ApiResult<StatusCode> {
     found(
         state
-            .write(move |db| db.set_position(user.id, id, body.position))
+            .write(move |db| db.set_position(user.id, id, body.position, changed_at(body.at)))
             .await?,
     )
 }
@@ -426,12 +503,13 @@ async fn queue(
     Ok(Json(Queue { items }))
 }
 
-/// Replaces the Up Next queue with `ids`, in order.
+/// Replaces the Up Next queue with `ids`, in order, unless it was replaced
+/// later than `at`. Answers with the queue as it is then.
 #[utoipa::path(
     put, path = "/queue", operation_id = "setQueue", tag = tag::PODCASTS,
     request_body = QueueOrder,
     responses(
-        (status = 200, description = "The new queue", body = Queue),
+        (status = 200, description = "The queue", body = Queue),
         (status = 400, description = "More than 500 episodes", body = ErrorResponse),
     ),
 )]
@@ -444,7 +522,7 @@ async fn set_queue(
         return Err(ApiError::BadRequest("the queue holds at most 500 episodes"));
     }
     let items = state
-        .write(move |db| db.set_queue(user.id, &order.ids))
+        .write(move |db| db.set_queue(user.id, &order.ids, changed_at(order.at)))
         .await?;
     Ok(Json(Queue { items }))
 }
@@ -623,7 +701,7 @@ async fn read_all(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Updated>> {
     let updated = state
-        .write(move |db| db.mark_feed_read(user.id, &id))
+        .write(move |db| db.mark_feed_read(user.id, &id, now()))
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(Updated { updated }))
@@ -646,7 +724,7 @@ async fn mark_read(
 ) -> ApiResult<Json<Updated>> {
     check_search(&req.query)?;
     let updated = state
-        .write(move |db| db.mark_read(user.id, &req.query, req.from))
+        .write(move |db| db.mark_read(user.id, &req.query, req.from, now()))
         .await?;
     Ok(Json(Updated { updated }))
 }
@@ -1244,7 +1322,7 @@ mod tests {
         );
 
         // Revoking the device locks it out.
-        assert!(s.db().remove_device("new-phone").unwrap());
+        assert!(s.db().remove_device("new-phone", None).unwrap());
         assert_eq!(
             call(&s, "GET", "/api/v1/feeds", None, device).await.0,
             StatusCode::UNAUTHORIZED
@@ -1495,6 +1573,74 @@ mod tests {
             client_address(&proxied, &axum::http::HeaderMap::new(), None),
             "unknown"
         );
+    }
+
+    #[tokio::test]
+    async fn changes_sync_a_second_client() {
+        let (s, chris, anna) = household().await;
+        let changes = async |query: &str, token: &String| {
+            let uri = format!("/api/v1/changes{query}");
+            let (status, body) = call(&s, "GET", &uri, None, Some(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Changes>(&body).unwrap()
+        };
+        let start = changes("", &chris).await;
+        assert!(start.items.is_empty());
+        let (_, body) = call(&s, "GET", "/api/v1/items", None, Some(&chris)).await;
+        let item = serde_json::from_str::<ItemPage>(&body).unwrap().items[0].id;
+
+        let read = format!("/api/v1/items/{item}/read");
+        let put = async |body: &str| {
+            let (status, _) = call(&s, "PUT", &read, Some(body), Some(&chris)).await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        };
+        put(r#"{"value":true}"#).await;
+        // Made before that, sent after.
+        put(r#"{"value":false,"at":5}"#).await;
+        let since = format!("?since={}&limit=10", start.next);
+        let news = changes(&since, &chris).await;
+        assert_eq!(news.items.len(), 1);
+        assert!(news.items[0].read && news.items[0].id == item);
+        assert!(changes(&since, &anna).await.items.is_empty());
+
+        // A clock running ahead doesn't hold off later changes.
+        put(r#"{"value":true,"at":99999999999}"#).await;
+        put(r#"{"value":false}"#).await;
+        let news = changes(&format!("?since={}", news.next), &chris).await;
+        assert!(!news.items[0].read);
+
+        let uri = "/api/v1/changes?since=nonsense";
+        let (status, body) = call(&s, "GET", uri, None, Some(&chris)).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, r#"{"error":"invalid since"}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn devices_are_listed_and_signed_out() {
+        let (s, chris, anna) = household().await;
+        let names = async |token: &String| {
+            let (status, body) = call(&s, "GET", "/api/v1/devices", None, Some(token)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let devices: Vec<Device> = serde_json::from_str(&body).unwrap();
+            devices.into_iter().map(|d| d.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&anna).await, ["phone"], "her own");
+        assert_eq!(names(&chris).await, ["phone", "laptop"], "an admin: all");
+
+        // Someone else's device looks like no device.
+        let revoke = async |name: &str, token: &String| {
+            let uri = format!("/api/v1/devices/{name}");
+            call(&s, "DELETE", &uri, None, Some(token)).await.0
+        };
+        assert_eq!(revoke("laptop", &anna).await, StatusCode::NOT_FOUND);
+        assert_eq!(revoke("nothing", &chris).await, StatusCode::NOT_FOUND);
+        assert_eq!(revoke("phone", &chris).await, StatusCode::NO_CONTENT);
+        let (status, _) = call(&s, "GET", "/api/v1/devices", None, Some(&anna)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "signed out");
+        // Itself, too.
+        assert_eq!(revoke("laptop", &chris).await, StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

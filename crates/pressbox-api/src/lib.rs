@@ -36,6 +36,11 @@ pub struct Feed {
     pub last_fetched: Option<i64>,
     /// The error from the last fetch, if it failed.
     pub last_error: Option<String>,
+    /// Where the feed has moved for good, if its server says so (a 301 or 308
+    /// redirect). It is still fetched, through the redirect; the `url` in the
+    /// configuration should be changed to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
     /// The feed was removed from the configuration but is kept because it
     /// has starred items. It is no longer fetched.
     #[serde(default)]
@@ -179,6 +184,10 @@ pub struct Position {
     /// Seconds into the media. 0 forgets the position (when the media was
     /// finished, say).
     pub position: u32,
+    /// When the user stopped there (Unix seconds); now if unset. Ignored if
+    /// the server has a later position. For a client that was offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
 }
 
 /// Response to `GET` and `PUT /api/v1/queue`: the user's Up Next list, the
@@ -196,6 +205,11 @@ pub struct Queue {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct QueueOrder {
     pub ids: Vec<i64>,
+    /// When the user made this list (Unix seconds); now if unset. Ignored if
+    /// the queue was replaced later than that, and episodes marked read since
+    /// are left out. For a client that was offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
 }
 
 /// Response to `GET /api/v1/items/{id}/chapters`, from the episode's
@@ -267,6 +281,10 @@ pub struct ItemPage {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct Flag {
     pub value: bool,
+    /// When the user changed it (Unix seconds); now if unset. Ignored if the
+    /// server has a later change. For a client that was offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
 }
 
 /// Response for `POST /api/v1/feeds/{id}/read-all`.
@@ -324,6 +342,43 @@ pub struct ItemQuery {
     /// takes precedence over `offset`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+/// Query parameters for `GET /api/v1/changes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema, utoipa::IntoParams))]
+#[cfg_attr(feature = "openapi", into_params(parameter_in = Query))]
+pub struct ChangesQuery {
+    /// The `next` of an earlier answer. Opaque. Without it, the answer only
+    /// says where to start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// The most changes to answer with: 200 unless set, and at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Response to `GET /api/v1/changes`: what is different for this user since
+/// `since`, as it is now, however often it changed in between.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct Changes {
+    /// Items that are new, were updated by their feed, or whose read,
+    /// starred or position changed. As in lists, without `content`.
+    pub items: Vec<Item>,
+    /// The ids of items that are gone. Some may be ones the client never had.
+    pub removed: Vec<i64>,
+    /// The Up Next queue, as item ids in order, if it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Vec<i64>>,
+    /// Pass as `since` next time.
+    pub next: String,
+    /// There are more changes: ask again with `next` right away.
+    pub more: bool,
+    /// The server can't tell what changed since `since` (it was too long ago,
+    /// or the user's feeds changed): fetch the lists again, then go on from
+    /// `next`.
+    pub reset: bool,
 }
 
 /// Body for `POST /api/v1/pair`: a client asking to be paired.
@@ -494,4 +549,20 @@ pub struct Status {
     pub users: u32,
     pub devices: u32,
     pub pending_pairings: u32,
+    /// Feeds whose server says they moved for good.
+    #[serde(default)]
+    pub moved_feeds: Vec<MovedFeed>,
+    /// The URLs of feeds whose server says they are gone for good (HTTP 410).
+    #[serde(default)]
+    pub gone_feeds: Vec<String>,
+}
+
+/// A feed that answers with a permanent redirect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct MovedFeed {
+    /// The URL in the configuration.
+    pub url: String,
+    /// The one to change it to.
+    pub moved_to: String,
 }

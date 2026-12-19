@@ -6,7 +6,8 @@
 //! Each feed has its own schedule. After a successful fetch the next one is
 //! `interval` seconds later, or later still if the server's `Cache-Control:
 //! max-age` asks for that. After a failure the delay doubles each time (up to
-//! a day), and a `Retry-After` from a 429 or 503 is honored.
+//! a day), and a `Retry-After` from a 429 or 503 is honored. A feed that is
+//! gone (410) is tried once a day.
 
 use std::{
     collections::HashMap,
@@ -21,7 +22,7 @@ use reqwest::{
     StatusCode,
     header::{
         CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH,
-        LAST_MODIFIED, RETRY_AFTER,
+        LAST_MODIFIED, LOCATION, RETRY_AFTER,
     },
 };
 use tracing::{info, warn};
@@ -58,9 +59,11 @@ fn builder() -> reqwest::ClientBuilder {
 
 /// The client for the feeds the configuration names. Whoever wrote the
 /// configuration chose those URLs, so they may be anywhere, the local
-/// network included.
+/// network included. It leaves redirects to [`get_feed`].
 pub fn client() -> Result<reqwest::Client> {
-    Ok(builder().build()?)
+    Ok(builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
 }
 
 /// Whether an address is out on the internet, rather than loopback, the
@@ -277,6 +280,11 @@ impl Links {
         self.public_only
     }
 
+    /// Reaches anything, the local network and this machine included.
+    pub fn anywhere() -> Result<Self> {
+        Ok(Self::unrestricted(builder().build()?))
+    }
+
     /// Reaches whatever `http` does.
     pub fn unrestricted(http: reqwest::Client) -> Self {
         Self {
@@ -323,6 +331,9 @@ pub enum Outcome {
     Ok { max_age: Option<u64> },
     /// Failed. `retry_after` is from a `Retry-After` header.
     Failed { retry_after: Option<u64> },
+    /// The server says the feed is gone for good, so it is only looked at
+    /// once a day in case that was a mistake.
+    Gone,
 }
 
 /// When to fetch a feed next, and its new consecutive-failure count.
@@ -334,6 +345,7 @@ pub fn schedule(now: i64, interval: u64, fails_before: u32, outcome: Outcome) ->
             let backoff = interval.saturating_mul(1 << (fails - 1).min(6));
             (backoff.max(retry_after.unwrap_or(0)), fails)
         }
+        Outcome::Gone => (MAX_DELAY, fails_before.saturating_add(1)),
     };
     let delay = i64::try_from(delay.min(MAX_DELAY)).unwrap_or(i64::MAX);
     (now.saturating_add(delay), fails)
@@ -435,11 +447,12 @@ async fn refresh_one(state: Arc<AppState>, target: FetchTarget) -> Refreshed {
             items,
             max_age,
         }) => (*result, items, Outcome::Ok { max_age }),
-        Ok(Polled::NotModified { max_age }) => (
+        Ok(Polled::NotModified { max_age, moved_to }) => (
             FetchResult {
                 etag: target.etag.clone(),
                 last_modified: target.last_modified.clone(),
                 not_modified: true,
+                moved_to,
                 ..Default::default()
             },
             Vec::new(),
@@ -450,11 +463,17 @@ async fn refresh_one(state: Arc<AppState>, target: FetchTarget) -> Refreshed {
             (
                 FetchResult {
                     error: Some(e.message),
+                    moved_to: e.moved_to,
+                    gone: e.gone,
                     ..Default::default()
                 },
                 Vec::new(),
-                Outcome::Failed {
-                    retry_after: e.retry_after,
+                if e.gone {
+                    Outcome::Gone
+                } else {
+                    Outcome::Failed {
+                        retry_after: e.retry_after,
+                    }
                 },
             )
         }
@@ -727,37 +746,96 @@ enum Polled {
     },
     NotModified {
         max_age: Option<u64>,
+        moved_to: Option<String>,
     },
 }
 
+#[derive(Default)]
 struct PollError {
     message: String,
     retry_after: Option<u64>,
+    /// Where a permanent redirect led before it failed.
+    moved_to: Option<String>,
+    gone: bool,
 }
 
 impl<E: std::fmt::Display> From<E> for PollError {
     fn from(e: E) -> Self {
         Self {
             message: e.to_string(),
-            retry_after: None,
+            ..Self::default()
         }
     }
 }
 
+/// The most redirects followed for one fetch, as reqwest does by itself.
+const MAX_REDIRECTS: usize = 10;
+
+/// Where a response redirects to, if it does.
+fn redirect_target(resp: &reqwest::Response, from: &reqwest::Url) -> Option<reqwest::Url> {
+    if !matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = resp.headers().get(LOCATION)?.to_str().ok()?;
+    let mut to = from.join(location).ok()?;
+    // A name and password in the configured URL are for its server only.
+    if to.origin() == from.origin() && to.username().is_empty() && to.password().is_none() {
+        let _ = to.set_username(from.username());
+        let _ = to.set_password(from.password());
+    }
+    Some(to)
+}
+
+/// Requests a feed, following redirects, and says where it has moved for
+/// good: as far as the redirects are permanent. After a temporary one the
+/// address may be different next time. `http` must not follow redirects
+/// itself, as it wouldn't say which kind they were.
+async fn get_feed(
+    http: &reqwest::Client,
+    target: &FetchTarget,
+) -> Result<(reqwest::Response, Option<String>), PollError> {
+    let mut url = reqwest::Url::parse(&target.url)?;
+    let mut moved_to = None;
+    let mut permanent = true;
+    for _ in 0..=MAX_REDIRECTS {
+        let mut req = http.get(url.clone());
+        if let Some(etag) = &target.etag {
+            req = req.header(IF_NONE_MATCH, etag);
+        }
+        if let Some(lm) = &target.last_modified {
+            req = req.header(IF_MODIFIED_SINCE, lm);
+        }
+        let resp = req.send().await?;
+        let Some(to) = redirect_target(&resp, &url) else {
+            return Ok((resp, moved_to));
+        };
+        permanent &= matches!(
+            resp.status(),
+            StatusCode::MOVED_PERMANENTLY | StatusCode::PERMANENT_REDIRECT
+        );
+        if permanent {
+            moved_to = Some(to.to_string());
+        }
+        url = to;
+    }
+    Err("too many redirects".into())
+}
+
 async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<Polled, PollError> {
-    let mut req = http.get(&target.url);
-    if let Some(etag) = &target.etag {
-        req = req.header(IF_NONE_MATCH, etag);
-    }
-    if let Some(lm) = &target.last_modified {
-        req = req.header(IF_MODIFIED_SINCE, lm);
-    }
-    let resp = req.send().await?;
+    let (resp, moved_to) = get_feed(http, target).await?;
     let status = resp.status();
     let headers = resp.headers();
     let max_age = max_age(headers);
     if status == StatusCode::NOT_MODIFIED {
-        return Ok(Polled::NotModified { max_age });
+        return Ok(Polled::NotModified { max_age, moved_to });
+    }
+    if status == StatusCode::GONE {
+        return Err(PollError {
+            message: "the feed is gone (HTTP 410)".to_owned(),
+            moved_to,
+            gone: true,
+            ..PollError::default()
+        });
     }
     if !status.is_success() {
         let throttled = matches!(
@@ -767,6 +845,8 @@ async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<
         return Err(PollError {
             message: format!("HTTP {status}"),
             retry_after: throttled.then(|| retry_after(headers, now)).flatten(),
+            moved_to,
+            gone: false,
         });
     }
     // Taken before the body is read, which consumes the response.
@@ -785,6 +865,7 @@ async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<
         .map_err(|e| format!("{e:#}"))?;
     result.etag = etag;
     result.last_modified = last_modified;
+    result.moved_to = moved_to;
     Ok(Polled::Fresh {
         result: Box::new(result),
         items,
@@ -1083,6 +1164,7 @@ mod tests {
     fn schedules_successes_and_backs_off_failures() {
         let ok = |max_age| Outcome::Ok { max_age };
         let fail = |retry_after| Outcome::Failed { retry_after };
+        assert_eq!(schedule(0, 600, 2, Outcome::Gone), (86_400, 3));
         assert_eq!(schedule(1000, 600, 3, ok(None)), (1600, 0));
         assert_eq!(
             schedule(1000, 600, 0, ok(Some(60))),
@@ -1270,7 +1352,7 @@ mod tests {
         assert_eq!(fetch(&state, rss(6, "Item")), 6);
         let oldest = state.reader().items(user, &Default::default()).unwrap();
         let oldest = oldest.items.last().unwrap().id;
-        state.db().set_starred(user, oldest, true).unwrap();
+        state.db().set_starred(user, oldest, true, 0).unwrap();
 
         // With room for three, the rest are pruned, except the starred one.
         state.max_items_per_feed = 3;
@@ -1471,6 +1553,137 @@ mod tests {
         let body = download(&any, &format!("{by_name}/to-address"), 100).await;
         assert_eq!(body.unwrap(), b"ok");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn says_where_feeds_moved_and_which_are_gone() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        let to = |status: u16, to: &'static str| {
+            let status = StatusCode::from_u16(status).unwrap();
+            get(move || async move { (status, [("location", to)]) })
+        };
+        let app = Router::new()
+            .route(
+                "/feed",
+                get(|headers: HeaderMap| async move {
+                    if headers.contains_key("if-none-match") {
+                        return Err(StatusCode::NOT_MODIFIED);
+                    }
+                    let feed = r#"<rss version="2.0"><channel><title>F</title></channel></rss>"#;
+                    Ok(([("etag", "\"1\"")], feed))
+                }),
+            )
+            .route("/old", to(301, "/older"))
+            .route("/older", to(308, "/feed"))
+            .route("/away", to(302, "/old"))
+            .route("/moved-then-away", to(301, "/away"))
+            .route("/moved-and-lost", to(301, "/nothing"))
+            .route("/loop", to(301, "/loop"))
+            .route("/nowhere", get(|| async { StatusCode::FOUND }))
+            .route("/gone", get(|| async { StatusCode::GONE }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let paths = [
+            "feed",
+            "old",
+            "away",
+            "moved-then-away",
+            "moved-and-lost",
+            "loop",
+            "nowhere",
+            "gone",
+        ];
+        let config: String = paths
+            .iter()
+            .map(|p| format!("[feeds.{p}]\nurl = \"http://{addr}/{p}\"\n"))
+            .collect();
+        let mut db = crate::db::Db::open_in_memory().unwrap();
+        db.sync(&crate::config::Config::parse(&config).unwrap())
+            .unwrap();
+        let user = db.only_user().unwrap().unwrap().id;
+        let mut state = AppState::new(db, None, 100).unwrap();
+        state.http = builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let state = Arc::new(state);
+        let before = now();
+        // The second time, with an ETag, the feeds that work answer 304.
+        for _ in 0..2 {
+            let stats = run_due(state.clone(), 1800).await.unwrap();
+            assert_eq!((stats.fetched, stats.failed), (8, 4));
+            let db = state.reader();
+            let feeds = db.feeds(user).unwrap();
+            let feed = |id: &str| feeds.iter().find(|f| f.id == id).unwrap();
+            let moved = |id: &str| {
+                let to = feed(id).moved_to.clone();
+                to.map(|to| to.replace(&format!("http://{addr}"), ""))
+            };
+            assert_eq!(moved("feed"), None);
+            assert_eq!(moved("old").as_deref(), Some("/feed"), "all the way");
+            assert_eq!(moved("away"), None, "only for now");
+            assert_eq!(
+                moved("moved-then-away").as_deref(),
+                Some("/away"),
+                "as far as it is permanent"
+            );
+            assert_eq!(moved("moved-and-lost").as_deref(), Some("/nothing"));
+            let error = |id: &str| feed(id).last_error.as_deref();
+            for id in ["feed", "old", "away", "moved-then-away"] {
+                assert_eq!(error(id), None, "{id}");
+            }
+            assert_eq!(error("moved-and-lost"), Some("HTTP 404 Not Found"));
+            assert_eq!(error("loop"), Some("too many redirects"));
+            assert_eq!(error("nowhere"), Some("HTTP 302 Found"));
+            assert_eq!(error("gone"), Some("the feed is gone (HTTP 410)"));
+            let (moved, gone) = db.moved_and_gone().unwrap();
+            assert_eq!(moved.len(), 3);
+            assert_eq!(gone, [format!("http://{addr}/gone")]);
+            // Gone: tomorrow. The other failures sooner.
+            let due: Vec<_> = db
+                .due_targets(before + i64::try_from(MAX_DELAY).unwrap() - 1, 1800)
+                .unwrap();
+            assert_eq!(due.len(), 7);
+            assert!(!due.iter().any(|t| t.url.ends_with("/gone")));
+            drop(db);
+            state.db().break_with("UPDATE sources SET next_fetch = 0");
+        }
+
+        // Back where it was, or back at all: nothing to report.
+        let url = format!("http://{addr}/gone");
+        state
+            .db()
+            .record_fetch(&url, 1, &FetchResult::default())
+            .unwrap();
+        assert!(state.reader().moved_and_gone().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn credentials_stay_with_their_server() {
+        let redirect = |location: &str| {
+            let resp = axum::http::Response::builder()
+                .status(301)
+                .header("location", location)
+                .body("")
+                .unwrap();
+            let from = reqwest::Url::parse("https://me:secret@a.example/feed").unwrap();
+            redirect_target(&resp.into(), &from).map(String::from)
+        };
+        let same = "https://me:secret@a.example/new";
+        assert_eq!(redirect("/new").as_deref(), Some(same));
+        assert_eq!(redirect("https://a.example/new").as_deref(), Some(same));
+        assert_eq!(
+            redirect("https://b.example/new").as_deref(),
+            Some("https://b.example/new")
+        );
+        assert_eq!(redirect("https://"), None);
     }
 
     #[tokio::test]

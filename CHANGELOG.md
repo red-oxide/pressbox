@@ -22,6 +22,10 @@ own releases.
 
 ### Upgrading
 
+- Take a backup first, with `sudo pressboxctl backup`. The database is upgraded
+  when the new pressboxd first starts, and 26.0.0 can't open it after that, so
+  going back means restoring the backup (see `docs/server.md`).
+
 - Flakes using pressbox should drop any `pressbox.inputs.*.follows`: its inputs
   are pinned with tack now, so there is nothing to follow (see Project).
 
@@ -43,6 +47,14 @@ own releases.
 
 ### Server
 
+- `GET /api/v1/changes` says what changed for a user since an earlier call: new,
+  updated and removed items, read, starred and position changes, and Up Next. A
+  client with its own copy no longer has to fetch its lists again.
+
+- Read, starred, position and queue writes take an optional `at`, when the change
+  was made. One older than what the server has is ignored, so a client coming
+  back online doesn't undo newer changes.
+
 - A container image, `ghcr.io/red-oxide/pressbox`, for x86_64 and aarch64, with
   `pressboxd` and `pressboxctl`. It is built with Nix, runs as a user other than
   root, and is published with each release. `contrib/` has a Quadlet and a
@@ -52,6 +64,14 @@ own releases.
   (`hourly`, `daily` or `weekly`) and `keep`. The NixOS module still uses a
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
+
+- `GET /api/v1/devices` lists where a user is signed in, and
+  `DELETE /api/v1/devices/{name}` signs a device out: their own, or anyone's for
+  admins. Only `pressboxctl` could before.
+
+- `pressboxctl status` lists feeds whose server says they moved for good, with the
+  address to change them to, and feeds that are gone (HTTP 410), which are now
+  only tried once a day. The API has the new address as a feed's `moved_to`.
 
 - `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
   `pressbox.toml`, and the OPML commands read standard input with `-`.

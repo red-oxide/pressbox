@@ -12,7 +12,7 @@ image, run it inside: `podman exec pressbox pressboxctl status`.
 
 | Command | What it does |
 | --------------------------------------- | ---------------------------------------------------------- |
-| `status` | Feeds (failing, removed), items, users, devices, pairings |
+| `status` | Feeds (failing, removed, moved, gone), items, users, devices, pairings |
 | `users` | Users, admins, and their feed and device counts |
 | `pairings` | Pending pairing requests |
 | `approve CODE [--user U]` / `deny CODE` | Answer one |

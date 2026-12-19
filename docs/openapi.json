@@ -10,6 +10,161 @@
     "version": "1"
   },
   "paths": {
+    "/api/v1/changes": {
+      "get": {
+        "tags": [
+          "items"
+        ],
+        "summary": "What changed since an earlier call: new, updated and removed items, read,\nstarred and position changes, and Up Next. Start with no `since`, then\nfetch the lists, then keep asking with the `next` of the last answer.",
+        "operationId": "listChanges",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "The `next` of an earlier answer. Opaque. Without it, the answer only\nsays where to start from.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "The most changes to answer with: 200 unless set, and at most 500.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changes"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A malformed `since`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/devices": {
+      "get": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Where the user is signed in. Admins see everyone's devices.",
+        "operationId": "listDevices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Device"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/devices/{name}": {
+      "delete": {
+        "tags": [
+          "devices"
+        ],
+        "summary": "Signs a device out by revoking its token: one of the user's own, or, for\nadmins, anyone's.",
+        "operationId": "revokeDevice",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The device's `name`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The device's token is revoked"
+          },
+          "401": {
+            "description": "A missing or unknown token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such device, or not this user's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ]
+      }
+    },
     "/api/v1/feeds": {
       "get": {
         "tags": [
@@ -426,7 +581,7 @@
         "tags": [
           "podcasts"
         ],
-        "summary": "Saves where the user stopped playing an episode. The last write wins.",
+        "summary": "Saves where the user stopped playing an episode. A position older than the\none stored is ignored.",
         "operationId": "setPosition",
         "parameters": [
           {
@@ -487,7 +642,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Marks an item read or unread. Marking it read takes it out of Up Next.",
+        "summary": "Marks an item read or unread. Marking it read takes it out of Up Next. A\nchange older than the one stored is ignored.",
         "operationId": "setRead",
         "parameters": [
           {
@@ -548,7 +703,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Stars or unstars an item.",
+        "summary": "Stars or unstars an item. A change older than the one stored is ignored.",
         "operationId": "setStarred",
         "parameters": [
           {
@@ -1120,7 +1275,7 @@
         "tags": [
           "podcasts"
         ],
-        "summary": "Replaces the Up Next queue with `ids`, in order.",
+        "summary": "Replaces the Up Next queue with `ids`, in order, unless it was replaced\nlater than `at`. Answers with the queue as it is then.",
         "operationId": "setQueue",
         "requestBody": {
           "content": {
@@ -1134,7 +1289,7 @@
         },
         "responses": {
           "200": {
-            "description": "The new queue",
+            "description": "The queue",
             "content": {
               "application/json": {
                 "schema": {
@@ -1275,6 +1430,57 @@
           }
         }
       },
+      "Changes": {
+        "type": "object",
+        "description": "Response to `GET /api/v1/changes`: what is different for this user since\n`since`, as it is now, however often it changed in between.",
+        "required": [
+          "items",
+          "removed",
+          "next",
+          "more",
+          "reset"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "description": "Items that are new, were updated by their feed, or whose read,\nstarred or position changed. As in lists, without `content`."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "There are more changes: ask again with `next` right away."
+          },
+          "next": {
+            "type": "string",
+            "description": "Pass as `since` next time."
+          },
+          "queue": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The Up Next queue, as item ids in order, if it changed."
+          },
+          "removed": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "description": "The ids of items that are gone. Some may be ones the client never had."
+          },
+          "reset": {
+            "type": "boolean",
+            "description": "The server can't tell what changed since `since` (it was too long ago,\nor the user's feeds changed): fetch the lists again, then go on from\n`next`."
+          }
+        }
+      },
       "Chapter": {
         "type": "object",
         "required": [
@@ -1332,6 +1538,35 @@
               "$ref": "#/components/schemas/Chapter"
             },
             "description": "In order of `start`."
+          }
+        }
+      },
+      "Device": {
+        "type": "object",
+        "description": "A paired device.",
+        "required": [
+          "name",
+          "user",
+          "created"
+        ],
+        "properties": {
+          "created": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "last_seen": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "user": {
+            "type": "string",
+            "description": "The user it belongs to."
           }
         }
       },
@@ -1457,6 +1692,13 @@
             ],
             "description": "`podcast:medium`: `podcast`, `music`, `video`, `audiobook`, ..."
           },
+          "moved_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the feed has moved for good, if its server says so (a 301 or 308\nredirect). It is still fetched, through the redirect; the `url` in the\nconfiguration should be changed to this."
+          },
           "site_url": {
             "type": [
               "string",
@@ -1503,6 +1745,14 @@
           "value"
         ],
         "properties": {
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the user changed it (Unix seconds); now if unset. Ignored if the\nserver has a later change. For a client that was offline."
+          },
           "value": {
             "type": "boolean"
           }
@@ -1897,6 +2147,14 @@
           "position"
         ],
         "properties": {
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the user stopped there (Unix seconds); now if unset. Ignored if\nthe server has a later position. For a client that was offline."
+          },
           "position": {
             "type": "integer",
             "format": "int32",
@@ -1927,6 +2185,14 @@
           "ids"
         ],
         "properties": {
+          "at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the user made this list (Unix seconds); now if unset. Ignored if\nthe queue was replaced later than that, and episodes marked read since\nare left out. For a client that was offline."
+          },
           "ids": {
             "type": "array",
             "items": {
@@ -2069,6 +2335,10 @@
     {
       "name": "pairing",
       "description": "How a device gets a token, and approving others"
+    },
+    {
+      "name": "devices",
+      "description": "Where a user is signed in"
     },
     {
       "name": "server",

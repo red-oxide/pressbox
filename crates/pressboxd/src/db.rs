@@ -13,13 +13,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use pressbox_api::{Device, Feed, Item, ItemPage, ItemQuery, Media, UserInfo};
+use pressbox_api::{Changes, Device, Feed, Item, ItemPage, ItemQuery, Media, MovedFeed, UserInfo};
 use rusqlite::{Connection, OptionalExtension, ToSql, params, params_from_iter};
 
 use crate::{config::Config, sanitize};
 
 pub const DEFAULT_LIMIT: u32 = 50;
 pub const MAX_LIMIT: u32 = 500;
+/// Changes per answer of `changes`, unless asked for more or fewer.
+const DEFAULT_CHANGES: u32 = 200;
 
 /// Schema changes, applied in order. `PRAGMA user_version` records how many
 /// have run. Never edit one that has shipped; append a new one.
@@ -232,6 +234,66 @@ const MIGRATIONS: &[&str] = &[
     r"
     UPDATE items SET full_content = NULL WHERE full_content = '';
     ",
+    // 12: syncing. When each part of a user's state was last changed, so an
+    // older change arriving late (from a client that was offline) is told
+    // from a newer one; 0: before this was kept. And `changes`, what
+    // `GET /api/v1/changes` reads: one row for each item that changed, for
+    // everyone (user 0: stored, updated or deleted) or for one user (read,
+    // starred, position), under the number of its latest change. A deleted
+    // item leaves a `gone` row for a while. Item 0 stands for the user's
+    // queue. Triggers keep it, so no write can forget to. They delete and
+    // insert rather than replace, since a statement's own `OR IGNORE` would
+    // override an `OR REPLACE` in a trigger. `changes_from` is the oldest
+    // change a user can still catch up from.
+    r"
+    ALTER TABLE item_state ADD COLUMN read_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE item_state ADD COLUMN starred_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE item_state ADD COLUMN position_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN queue_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN changes_from INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE changes (
+        seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        item_id INTEGER NOT NULL,
+        at      INTEGER NOT NULL DEFAULT (unixepoch()),
+        gone    INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX changes_by_item ON changes (item_id, user_id);
+    CREATE INDEX changes_gone ON changes (at) WHERE gone = 1;
+
+    CREATE TRIGGER item_added AFTER INSERT ON items BEGIN
+        DELETE FROM changes WHERE item_id = new.id;
+        INSERT INTO changes (user_id, item_id) VALUES (0, new.id);
+    END;
+    CREATE TRIGGER item_updated AFTER UPDATE OF
+        title, url, author, summary, content, published, media, full_content ON items BEGIN
+        DELETE FROM changes WHERE item_id = new.id AND user_id = 0;
+        INSERT INTO changes (user_id, item_id) VALUES (0, new.id);
+    END;
+    CREATE TRIGGER item_deleted AFTER DELETE ON items BEGIN
+        DELETE FROM changes WHERE item_id = old.id;
+        INSERT INTO changes (user_id, item_id, gone) VALUES (0, old.id, 1);
+    END;
+    CREATE TRIGGER item_state_added AFTER INSERT ON item_state
+    WHEN new.read != 0 OR new.starred != 0 OR new.position != 0 BEGIN
+        DELETE FROM changes WHERE item_id = new.item_id AND user_id = new.user_id;
+        INSERT INTO changes (user_id, item_id) VALUES (new.user_id, new.item_id);
+    END;
+    CREATE TRIGGER item_state_updated AFTER UPDATE OF read, starred, position ON item_state
+    WHEN new.read != old.read OR new.starred != old.starred OR new.position != old.position BEGIN
+        DELETE FROM changes WHERE item_id = new.item_id AND user_id = new.user_id;
+        INSERT INTO changes (user_id, item_id) VALUES (new.user_id, new.item_id);
+    END;
+    CREATE TRIGGER user_deleted AFTER DELETE ON users BEGIN
+        DELETE FROM changes WHERE user_id = old.id;
+    END;
+    ",
+    // 13: where a feed says it moved for good, and whether it says it is gone,
+    // for whoever keeps the configuration.
+    r"
+    ALTER TABLE sources ADD COLUMN moved_to TEXT;
+    ALTER TABLE sources ADD COLUMN gone INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -239,6 +301,10 @@ const MIGRATIONS: &[&str] = &[
 pub const REFRESH_GAP: i64 = 60;
 /// The same for feeds whose last fetch failed, which are backing off.
 pub const FAILING_REFRESH_GAP: i64 = 600;
+
+/// How long a deleted item is reported as removed, in seconds. A client
+/// that last synced longer ago starts over.
+const REMOVED_KEPT: i64 = 30 * 86_400;
 
 /// The most episodes a user's queue holds.
 pub const MAX_QUEUE: usize = 500;
@@ -285,6 +351,10 @@ pub struct FetchResult {
     /// The server answered 304: the feed is as last read, so its artwork and
     /// medium stay as stored rather than being cleared.
     pub not_modified: bool,
+    /// Where a permanent redirect led.
+    pub moved_to: Option<String>,
+    /// The server answered 410: the feed is gone for good.
+    pub gone: bool,
     /// When to fetch next (Unix seconds).
     pub next_fetch: i64,
     pub fail_count: u32,
@@ -484,6 +554,7 @@ impl Db {
     pub fn sync(&mut self, config: &Config) -> Result<()> {
         let users = config.users();
         let tx = self.conn.transaction()?;
+        let before = followed(&tx)?;
         {
             // The placeholder from migration 3 becomes the first admin (or
             // first user), keeping the state of the single-user days.
@@ -591,7 +662,142 @@ impl Db {
             }
             collect_garbage(&tx)?;
         }
+        // Following a feed someone else already did, or no longer following
+        // one they still do, changes what a user sees without any item
+        // changing: they start over.
+        for (user, feeds) in followed(&tx)? {
+            if before.get(&user) != Some(&feeds) {
+                let seq = record_queue_change(&tx, user)?;
+                tx.execute(
+                    "UPDATE users SET changes_from = ?2 WHERE id = ?1",
+                    params![user, seq],
+                )?;
+            }
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// What changed for a user since `since`, a `next` from an earlier call:
+    /// up to `limit` changes, oldest first. Without `since`, nothing but
+    /// where to start from.
+    pub fn changes(
+        &self,
+        user: i64,
+        since: Option<&str>,
+        limit: Option<u32>,
+        now: i64,
+    ) -> Result<Changes> {
+        // Read before the changes: one made in between is then seen again
+        // next time rather than missed.
+        let latest: i64 = self
+            .conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'changes'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let start = |reset| Changes {
+            next: format!("{latest}.{now}"),
+            reset,
+            ..Changes::default()
+        };
+        let Some(since) = since else {
+            return Ok(start(false));
+        };
+        let (since, issued) = parse_cursor(since)?;
+        if since > latest || self.too_old(user, since, issued)? {
+            return Ok(start(true));
+        }
+
+        let limit = limit.unwrap_or(DEFAULT_CHANGES).clamp(1, MAX_LIMIT);
+        let mut rows: Vec<(i64, i64, bool, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, item_id, user_id = ?1, gone FROM changes
+                 WHERE seq > ?2 AND seq <= ?3 AND user_id IN (0, ?1)
+                 ORDER BY seq LIMIT ?4",
+            )?
+            .query_map(params![user, since, latest, limit + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let next = match rows.last() {
+            Some((seq, ..)) if more => *seq,
+            _ => latest,
+        };
+
+        let mut item = self.conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS}, NULL FROM items i {USER_JOINS}
+             WHERE i.id = ?2 AND {VISIBLE}"
+        ))?;
+        let mut changes = Changes {
+            next: format!("{next}.{now}"),
+            more,
+            ..Changes::default()
+        };
+        let mut seen = BTreeSet::new();
+        for (_, id, own, gone) in rows {
+            if id == 0 {
+                changes.queue = Some(self.queue(user)?.iter().map(|i| i.id).collect());
+            } else if gone {
+                changes.removed.push(id);
+            } else if let Some(found) = item
+                .query_row(params![user, id], item_from_row)
+                .optional()?
+            {
+                // Once, though it may have changed for everyone and for
+                // this user.
+                if seen.insert(id) {
+                    changes.items.push(found);
+                }
+            } else if own {
+                // Out of sight now (the last star in a removed feed). Other
+                // items the user can't see belong to feeds they don't follow.
+                changes.removed.push(id);
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Whether changes after `since` can't all be told any more: the user's
+    /// feeds changed, or deleted items were forgotten. Or the database was
+    /// restored from a backup and has counted past `since` again: then the
+    /// change with that number is newer than the `issued` time of the client's
+    /// copy.
+    fn too_old(&self, user: i64, since: i64, issued: i64) -> Result<bool> {
+        let from: i64 = self
+            .conn
+            .prepare_cached("SELECT changes_from FROM users WHERE id = ?1")?
+            .query_row([user], |r| r.get(0))?;
+        let last_seen: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT at FROM changes WHERE seq <= ?1 ORDER BY seq DESC LIMIT 1")?
+            .query_row([since], |r| r.get(0))
+            .optional()?;
+        Ok(since < from || last_seen.is_some_and(|at| at > issued))
+    }
+
+    /// Forgets items deleted before `before`. Clients that haven't synced
+    /// since can't be told about them, so they start over.
+    fn forget_removed(&self, before: i64) -> Result<()> {
+        let last: Option<i64> = self.conn.query_row(
+            "SELECT MAX(seq) FROM changes WHERE gone = 1 AND at < ?1",
+            [before],
+            |r| r.get(0),
+        )?;
+        if let Some(last) = last {
+            self.conn.execute(
+                "UPDATE users SET changes_from = MAX(changes_from, ?1)",
+                [last],
+            )?;
+            self.conn
+                .execute("DELETE FROM changes WHERE gone = 1 AND at < ?1", [before])?;
+        }
         Ok(())
     }
 
@@ -661,9 +867,17 @@ impl Db {
         if result.error.is_some() {
             self.conn.execute(
                 "UPDATE sources SET last_fetched = ?2, last_error = ?3, next_fetch = ?4,
-                    fail_count = ?5
+                    fail_count = ?5, moved_to = COALESCE(?6, moved_to), gone = ?7
                  WHERE url = ?1",
-                params![url, now, result.error, result.next_fetch, result.fail_count],
+                params![
+                    url,
+                    now,
+                    result.error,
+                    result.next_fetch,
+                    result.fail_count,
+                    result.moved_to,
+                    result.gone,
+                ],
             )?;
         } else {
             self.conn.execute(
@@ -672,7 +886,8 @@ impl Db {
                     title = COALESCE(?5, title), site_url = COALESCE(?6, site_url),
                     next_fetch = ?7, fail_count = 0,
                     image = CASE WHEN ?10 THEN image ELSE ?8 END,
-                    medium = CASE WHEN ?10 THEN medium ELSE ?9 END
+                    medium = CASE WHEN ?10 THEN medium ELSE ?9 END,
+                    moved_to = ?11, gone = 0
                  WHERE url = ?1",
                 params![
                     url,
@@ -685,6 +900,7 @@ impl Db {
                     result.image,
                     result.medium,
                     result.not_modified,
+                    result.moved_to,
                 ],
             )?;
         }
@@ -821,7 +1037,7 @@ impl Db {
     /// Deletes the oldest items beyond `max` for a feed URL, and any
     /// published before `older_than`, except ones anybody starred or queued.
     pub fn prune(&self, source: &str, max: u32, older_than: Option<i64>) -> Result<usize> {
-        Ok(self.conn.execute(
+        let pruned = self.conn.execute(
             "DELETE FROM items WHERE source = ?1
                AND id NOT IN (SELECT item_id FROM item_state WHERE starred = 1)
                AND id NOT IN (SELECT item_id FROM queue)
@@ -829,7 +1045,9 @@ impl Db {
                     OR id NOT IN (SELECT id FROM items WHERE source = ?1
                                   ORDER BY published DESC, id DESC LIMIT ?2))",
             params![source, max, older_than.unwrap_or(i64::MIN)],
-        )?)
+        )?;
+        self.forget_removed(jiff::Timestamp::now().as_second() - REMOVED_KEPT)?;
+        Ok(pruned)
     }
 
     /// The newest items of a feed URL whose full article hasn't been
@@ -873,7 +1091,8 @@ impl Db {
                     s.tags, COUNT(i.id) - COALESCE(SUM(st.read), 0), COUNT(i.id),
                     src.last_fetched, CASE WHEN s.archived = 0 THEN src.last_error END,
                     s.archived, src.image, src.medium, COUNT(i.media),
-                    COUNT(i.media) - COALESCE(SUM(CASE WHEN i.media IS NOT NULL THEN st.read END), 0)
+                    COUNT(i.media) - COALESCE(SUM(CASE WHEN i.media IS NOT NULL THEN st.read END), 0),
+                    CASE WHEN s.archived = 0 THEN src.moved_to END
              FROM subscriptions s
              JOIN sources src ON src.url = s.source
              LEFT JOIN items i ON i.source = s.source
@@ -899,6 +1118,7 @@ impl Db {
                 medium: r.get(11)?,
                 episodes: r.get(12)?,
                 unread_episodes: r.get(13)?,
+                moved_to: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -950,7 +1170,13 @@ impl Db {
     /// Marks read every unread item a list shows (its filters, not its
     /// paging), or, given `from`, that item and the ones after it in the
     /// list. Returns how many were unread; 0 if the user can't see `from`.
-    pub fn mark_read(&self, user: i64, query: &ItemQuery, from: Option<i64>) -> Result<u32> {
+    pub fn mark_read(
+        &self,
+        user: i64,
+        query: &ItemQuery,
+        from: Option<i64>,
+        now: i64,
+    ) -> Result<u32> {
         let Filters {
             mut clauses,
             mut args,
@@ -968,12 +1194,15 @@ impl Db {
         }
         // Touches only the unread items, so the rows changed are the count.
         clauses.push("COALESCE(st.read, 0) = 0");
+        // `?2`: the clauses' own `?`s are numbered from there on.
+        args.insert(1, Box::new(now));
         let marked = self.conn.execute(
             &format!(
-                "INSERT INTO item_state (user_id, item_id, read)
-                 SELECT ?1, i.id, 1 FROM items i {index} {USER_JOINS}
+                "INSERT INTO item_state (user_id, item_id, read, read_at)
+                 SELECT ?1, i.id, 1, ?2 FROM items i {index} {USER_JOINS}
                  WHERE {}
-                 ON CONFLICT (user_id, item_id) DO UPDATE SET read = 1",
+                 ON CONFLICT (user_id, item_id) DO UPDATE
+                 SET read = 1, read_at = excluded.read_at",
                 clauses.join(" AND ")
             ),
             params_from_iter(args.iter()),
@@ -994,60 +1223,76 @@ impl Db {
             .optional()?)
     }
 
-    /// Sets `read` or `starred` for one item in one statement, which writes
-    /// nothing (and returns false) if the user cannot see the item. Checking
-    /// visibility with `item` first would read the item's whole text.
-    fn set_flag(&self, user: i64, id: i64, column: Flag, value: bool) -> Result<bool> {
-        let column = column.column();
+    /// Sets one part of a user's state for an item, changed at `at`, in one
+    /// statement. It writes nothing if the user cannot see the item, or if a
+    /// later change is stored already. Checking visibility with `item` first
+    /// would read the item's whole text.
+    fn set_state(
+        &self,
+        user: i64,
+        id: i64,
+        column: Column,
+        value: impl ToSql,
+        at: i64,
+    ) -> Result<Write> {
+        let column = column.name();
         // The WHERE clause also keeps SQLite from reading `ON CONFLICT` as
         // part of the join.
         let changed = self
             .conn
             .prepare_cached(&format!(
-                "INSERT INTO item_state (user_id, item_id, {column})
-                 SELECT ?1, i.id, ?3 FROM items i {USER_JOINS}
+                "INSERT INTO item_state (user_id, item_id, {column}, {column}_at)
+                 SELECT ?1, i.id, ?3, ?4 FROM items i {USER_JOINS}
                  WHERE i.id = ?2 AND {VISIBLE}
-                 ON CONFLICT (user_id, item_id) DO UPDATE SET {column} = excluded.{column}"
+                 ON CONFLICT (user_id, item_id) DO UPDATE
+                 SET {column} = excluded.{column}, {column}_at = excluded.{column}_at
+                 WHERE excluded.{column}_at >= {column}_at"
             ))?
-            .execute(params![user, id, value])?;
-        Ok(changed > 0)
-    }
-
-    /// Returns false if the user cannot see that item. Marking an item read
-    /// (finishing an episode, say) takes it out of the user's queue.
-    pub fn set_read(&self, user: i64, id: i64, read: bool) -> Result<bool> {
-        let changed = self.set_flag(user, id, Flag::Read, read)?;
-        if changed && read {
-            self.conn
-                .prepare_cached("DELETE FROM queue WHERE user_id = ?1 AND item_id = ?2")?
-                .execute(params![user, id])?;
+            .execute(params![user, id, value, at])?;
+        if changed > 0 {
+            return Ok(Write::Done);
         }
-        Ok(changed)
-    }
-
-    /// Returns false if the user cannot see that item. Unstarring the last
-    /// starred item of a removed feed drops the feed for that user.
-    pub fn set_starred(&self, user: i64, id: i64, starred: bool) -> Result<bool> {
-        let changed = self.set_flag(user, id, Flag::Starred, starred)?;
-        if changed && !starred {
-            collect_garbage(&self.conn)?;
-        }
-        Ok(changed)
-    }
-
-    /// Saves where the user stopped playing an item's media. Returns false
-    /// if they cannot see the item.
-    pub fn set_position(&self, user: i64, id: i64, position: u32) -> Result<bool> {
-        let changed = self
+        let visible = self
             .conn
             .prepare_cached(&format!(
-                "INSERT INTO item_state (user_id, item_id, position)
-                 SELECT ?1, i.id, ?3 FROM items i {USER_JOINS}
-                 WHERE i.id = ?2 AND {VISIBLE}
-                 ON CONFLICT (user_id, item_id) DO UPDATE SET position = excluded.position"
+                "SELECT 1 FROM items i {USER_JOINS} WHERE i.id = ?2 AND {VISIBLE}"
             ))?
-            .execute(params![user, id, position])?;
-        Ok(changed > 0)
+            .exists(params![user, id])?;
+        Ok(if visible { Write::Stale } else { Write::NoItem })
+    }
+
+    /// Marks an item read or unread, as of `at`. Returns false if the user
+    /// cannot see that item. Marking it read (finishing an episode, say)
+    /// takes it out of the user's queue.
+    pub fn set_read(&self, user: i64, id: i64, read: bool, at: i64) -> Result<bool> {
+        let write = self.set_state(user, id, Column::Read, read, at)?;
+        if write == Write::Done && read {
+            let queued = self
+                .conn
+                .prepare_cached("DELETE FROM queue WHERE user_id = ?1 AND item_id = ?2")?
+                .execute(params![user, id])?;
+            if queued > 0 {
+                record_queue_change(&self.conn, user)?;
+            }
+        }
+        Ok(write != Write::NoItem)
+    }
+
+    /// Stars or unstars an item, as of `at`. Returns false if the user cannot
+    /// see that item. Unstarring the last starred item of a removed feed
+    /// drops the feed for that user.
+    pub fn set_starred(&self, user: i64, id: i64, starred: bool, at: i64) -> Result<bool> {
+        let write = self.set_state(user, id, Column::Starred, starred, at)?;
+        if write == Write::Done && !starred {
+            collect_garbage(&self.conn)?;
+        }
+        Ok(write != Write::NoItem)
+    }
+
+    /// Saves where the user stopped playing an item's media, as of `at`.
+    /// Returns false if they cannot see the item.
+    pub fn set_position(&self, user: i64, id: i64, position: u32, at: i64) -> Result<bool> {
+        Ok(self.set_state(user, id, Column::Position, position, at)? != Write::NoItem)
     }
 
     /// The user's Up Next queue, in order: the queued items they can still
@@ -1066,9 +1311,19 @@ impl Db {
     }
 
     /// Replaces the user's queue with `ids`, in that order, leaving out items
-    /// they can't see, items without media and repeats. Returns the new queue.
-    pub fn set_queue(&mut self, user: i64, ids: &[i64]) -> Result<Vec<Item>> {
+    /// they can't see, items without media, repeats, and items marked read
+    /// after `at`, when the list was made. A list older than the queue is
+    /// ignored. Returns the queue as it is then.
+    pub fn set_queue(&mut self, user: i64, ids: &[i64], at: i64) -> Result<Vec<Item>> {
         let tx = self.conn.transaction()?;
+        let newer = tx.execute(
+            "UPDATE users SET queue_at = ?2 WHERE id = ?1 AND queue_at <= ?2",
+            params![user, at],
+        )?;
+        if newer == 0 {
+            drop(tx);
+            return self.queue(user);
+        }
         tx.execute("DELETE FROM queue WHERE user_id = ?1", params![user])?;
         {
             // `OR IGNORE` drops repeats: the first place an item is listed
@@ -1076,12 +1331,14 @@ impl Db {
             let mut insert = tx.prepare_cached(&format!(
                 "INSERT OR IGNORE INTO queue (user_id, item_id, rank)
                  SELECT ?1, i.id, ?3 FROM items i {USER_JOINS}
-                 WHERE i.id = ?2 AND i.media IS NOT NULL AND {VISIBLE}"
+                 WHERE i.id = ?2 AND i.media IS NOT NULL AND {VISIBLE}
+                   AND NOT (COALESCE(st.read, 0) = 1 AND st.read_at > ?4)"
             ))?;
             for (rank, id) in ids.iter().enumerate() {
-                insert.execute(params![user, id, i64::try_from(rank)?])?;
+                insert.execute(params![user, id, i64::try_from(rank)?, at])?;
             }
         }
+        record_queue_change(&tx, user)?;
         tx.commit()?;
         self.queue(user)
     }
@@ -1128,7 +1385,7 @@ impl Db {
 
     /// Marks every item of one of the user's feeds read. `None` if they have
     /// no such feed.
-    pub fn mark_feed_read(&self, user: i64, feed_id: &str) -> Result<Option<u32>> {
+    pub fn mark_feed_read(&self, user: i64, feed_id: &str, now: i64) -> Result<Option<u32>> {
         let source: Option<String> = self
             .conn
             .query_row(
@@ -1142,12 +1399,12 @@ impl Db {
         };
         // Touches only the unread items, so the rows changed are the count.
         let marked = self.conn.execute(
-            "INSERT INTO item_state (user_id, item_id, read)
-             SELECT ?1, i.id, 1 FROM items i
+            "INSERT INTO item_state (user_id, item_id, read, read_at)
+             SELECT ?1, i.id, 1, ?3 FROM items i
              LEFT JOIN item_state st ON st.item_id = i.id AND st.user_id = ?1
              WHERE i.source = ?2 AND COALESCE(st.read, 0) = 0
-             ON CONFLICT (user_id, item_id) DO UPDATE SET read = 1",
-            params![user, source],
+             ON CONFLICT (user_id, item_id) DO UPDATE SET read = 1, read_at = excluded.read_at",
+            params![user, source, now],
         )?;
         Ok(Some(u32::try_from(marked)?))
     }
@@ -1174,6 +1431,29 @@ impl Db {
                 })
             },
         )?)
+    }
+
+    /// The feeds whose servers say they moved for good, and the URLs of those
+    /// that are gone.
+    pub fn moved_and_gone(&self) -> Result<(Vec<MovedFeed>, Vec<String>)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, moved_to, gone FROM sources
+             WHERE (moved_to IS NOT NULL OR gone = 1)
+               AND url IN (SELECT source FROM subscriptions WHERE archived = 0)
+             ORDER BY url",
+        )?;
+        let (mut moved, mut gone) = (Vec::new(), Vec::new());
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let url: String = row.get(0)?;
+            if row.get(2)? {
+                gone.push(url);
+            } else {
+                let moved_to = row.get(1)?;
+                moved.push(MovedFeed { url, moved_to });
+            }
+        }
+        Ok((moved, gone))
     }
 
     pub fn users(&self) -> Result<Vec<UserInfo>> {
@@ -1296,12 +1576,15 @@ impl Db {
         Ok(found.map(|(user, _)| user))
     }
 
-    pub fn devices(&self) -> Result<Vec<Device>> {
+    /// The devices of `user`, or of everyone.
+    pub fn devices(&self, user: Option<i64>) -> Result<Vec<Device>> {
         let mut stmt = self.conn.prepare(
             "SELECT d.name, u.name, d.created, d.last_seen FROM devices d
-             JOIN users u ON u.id = d.user_id ORDER BY u.name, d.name",
+             JOIN users u ON u.id = d.user_id
+             WHERE ?1 IS NULL OR u.id = ?1
+             ORDER BY u.name, d.name",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([user], |r| {
             Ok(Device {
                 name: r.get(0)?,
                 user: r.get(1)?,
@@ -1312,12 +1595,13 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Returns false if there is no such device.
-    pub fn remove_device(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .conn
-            .execute("DELETE FROM devices WHERE name = ?1", [name])?
-            > 0)
+    /// Returns false if there is no such device, or it isn't `user`'s, when
+    /// one is given.
+    pub fn remove_device(&self, name: &str, user: Option<i64>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM devices WHERE name = ?1 AND (?2 IS NULL OR user_id = ?2)",
+            params![name, user],
+        )? > 0)
     }
 
     /// Runs SQL on the connection, for tests that need a broken database
@@ -1388,7 +1672,9 @@ pub fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// A `next_cursor` from `items`: the (published, id) of the last item sent.
+/// A `next_cursor` from `items`, the (published, id) of the last item sent,
+/// or a `next` from `changes`, the number of the last change and when that
+/// was.
 fn parse_cursor(cursor: &str) -> Result<(i64, i64)> {
     cursor
         .rsplit_once('.')
@@ -1396,7 +1682,7 @@ fn parse_cursor(cursor: &str) -> Result<(i64, i64)> {
         .ok_or_else(|| anyhow::Error::new(BadCursor))
 }
 
-/// A `cursor` that isn't one `items` gave out.
+/// A `cursor` or `since` that isn't one the server gave out.
 #[derive(Debug)]
 pub struct BadCursor;
 
@@ -1524,21 +1810,64 @@ const FTS_INSERT: &str = "INSERT INTO items_fts (rowid, title, body) VALUES (?1,
 /// Removes an item from the search index before it is indexed again.
 const FTS_DELETE: &str = "DELETE FROM items_fts WHERE rowid = ?1";
 
-/// The per-user flags on an item.
+/// The parts of a user's state for an item.
 #[derive(Debug, Clone, Copy)]
-enum Flag {
+enum Column {
     Read,
     Starred,
+    Position,
 }
 
-impl Flag {
-    /// Its `item_state` column. Only these fixed names are ever put in SQL.
-    const fn column(self) -> &'static str {
+impl Column {
+    /// Its `item_state` column; with `_at`, the one for when it changed.
+    /// Only these fixed names are ever put in SQL.
+    const fn name(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Starred => "starred",
+            Self::Position => "position",
         }
     }
+}
+
+/// What came of changing a user's state for an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Done,
+    /// A later change is stored already.
+    Stale,
+    /// The user can't see the item, or there is none.
+    NoItem,
+}
+
+/// Records that a user's queue changed, and returns the change's number.
+fn record_queue_change(conn: &Connection, user: i64) -> Result<i64> {
+    conn.execute(
+        "DELETE FROM changes WHERE item_id = 0 AND user_id = ?1",
+        [user],
+    )?;
+    conn.execute(
+        "INSERT INTO changes (user_id, item_id) VALUES (?1, 0)",
+        [user],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// The feed URLs each user follows, with the removed ones they kept.
+fn followed(conn: &Connection) -> Result<HashMap<i64, BTreeSet<(String, bool)>>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.id, s.source, s.archived FROM users u
+         LEFT JOIN subscriptions s ON s.user_id = u.id",
+    )?;
+    let mut feeds: HashMap<i64, BTreeSet<(String, bool)>> = HashMap::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let user = feeds.entry(row.get(0)?).or_default();
+        if let Some(source) = row.get(1)? {
+            user.insert((source, row.get(2)?));
+        }
+    }
+    Ok(feeds)
 }
 
 /// A user sees items of the feeds they follow, of removed feeds only their
@@ -1729,8 +2058,8 @@ mod tests {
 
         // From a3 down, in feed a only: a3 and the older a2 (same time,
         // lower id) and a1. Already-read items don't count.
-        db.set_read(chris, id("a1"), true).unwrap();
-        assert_eq!(db.mark_read(chris, &feed_a, Some(id("a3"))).unwrap(), 2);
+        db.set_read(chris, id("a1"), true, 0).unwrap();
+        assert_eq!(db.mark_read(chris, &feed_a, Some(id("a3")), 0).unwrap(), 2);
         let unread = ItemQuery {
             unread: Some(true),
             ..q()
@@ -1747,16 +2076,16 @@ mod tests {
             q: Some("b1".into()),
             ..q()
         };
-        assert_eq!(db.mark_read(chris, &search, None).unwrap(), 1);
+        assert_eq!(db.mark_read(chris, &search, None, 0).unwrap(), 1);
         assert_eq!(list(chris, &unread), ["a5", "a4"]);
 
         // An item the user can't see marks nothing.
         let c1 = db.items(anna, &q()).unwrap().items[0].id;
-        assert_eq!(db.mark_read(chris, &q(), Some(c1)).unwrap(), 0);
+        assert_eq!(db.mark_read(chris, &q(), Some(c1), 0).unwrap(), 0);
         assert_eq!(list(chris, &unread), ["a5", "a4"]);
 
         // No `from`: the whole list, however many pages.
-        assert_eq!(db.mark_read(chris, &q(), None).unwrap(), 2);
+        assert_eq!(db.mark_read(chris, &q(), None, 0).unwrap(), 2);
         assert!(list(chris, &unread).is_empty());
         assert!(db.feeds(chris).unwrap().iter().all(|f| f.unread == 0));
     }
@@ -1867,12 +2196,12 @@ mod tests {
         // anna's private feed is invisible to chris, even by id.
         let c1 = anna_items.items[0].id;
         assert!(db.item(chris, c1).unwrap().is_none());
-        assert!(!db.set_read(chris, c1, true).unwrap());
-        assert!(!db.set_starred(chris, c1, true).unwrap());
+        assert!(!db.set_read(chris, c1, true, 0).unwrap());
+        assert!(!db.set_starred(chris, c1, true, 0).unwrap());
 
         // Read state is per user.
         let a1 = anna_items.items[1].id;
-        db.set_read(chris, a1, true).unwrap();
+        db.set_read(chris, a1, true, 0).unwrap();
         assert!(db.item(chris, a1).unwrap().unwrap().read);
         assert!(!db.item(anna, a1).unwrap().unwrap().read);
         let unread = |u| {
@@ -1884,24 +2213,24 @@ mod tests {
                 .unread
         };
         assert_eq!((unread(chris), unread(anna)), (1, 2));
-        assert_eq!(db.mark_feed_read(anna, "a").unwrap(), Some(2));
+        assert_eq!(db.mark_feed_read(anna, "a", 0).unwrap(), Some(2));
         assert_eq!(
-            db.mark_feed_read(anna, "b").unwrap(),
+            db.mark_feed_read(anna, "b", 0).unwrap(),
             None,
             "not anna's feed id"
         );
         assert_eq!((unread(chris), unread(anna)), (1, 0));
         // Only what was still unread counts: chris had read one of two.
-        assert_eq!(db.mark_feed_read(chris, "a").unwrap(), Some(1));
-        assert_eq!(db.mark_feed_read(chris, "a").unwrap(), Some(0));
+        assert_eq!(db.mark_feed_read(chris, "a", 0).unwrap(), Some(1));
+        assert_eq!(db.mark_feed_read(chris, "a", 0).unwrap(), Some(0));
         // Marking read keeps a star.
-        db.set_starred(anna, a1, true).unwrap();
-        db.set_read(anna, a1, false).unwrap();
-        assert_eq!(db.mark_feed_read(anna, "a").unwrap(), Some(1));
+        db.set_starred(anna, a1, true, 0).unwrap();
+        db.set_read(anna, a1, false, 0).unwrap();
+        assert_eq!(db.mark_feed_read(anna, "a", 0).unwrap(), Some(1));
         let starred = db.item(anna, a1).unwrap().unwrap();
         assert!(starred.read && starred.starred);
-        db.set_starred(anna, a1, false).unwrap();
-        db.set_read(chris, a1, false).unwrap();
+        db.set_starred(anna, a1, false, 0).unwrap();
+        db.set_read(chris, a1, false, 0).unwrap();
 
         // Filters work per user.
         let unread_a = ItemQuery {
@@ -1950,8 +2279,8 @@ mod tests {
             .unwrap();
         let all = ItemQuery::default();
         let starred = db.items(user, &all).unwrap().items[0].id;
-        db.set_starred(user, starred, true).unwrap();
-        db.set_read(user, starred, true).unwrap();
+        db.set_starred(user, starred, true, 0).unwrap();
+        db.set_read(user, starred, true, 0).unwrap();
 
         // The same URL under a new id: one feed, each item once, state kept.
         db.sync(&config(&format!("[feeds.new]\nurl = \"{URL}\"")))
@@ -1986,7 +2315,7 @@ mod tests {
         db.upsert_items(A, 0, &[item("a1", Some(2)), item("a2", Some(1))])
             .unwrap();
         let a1 = db.items(chris, &q()).unwrap().items[0].id;
-        db.set_starred(anna, a1, true).unwrap();
+        db.set_starred(anna, a1, true, 0).unwrap();
         db.record_fetch(
             A,
             1,
@@ -2046,7 +2375,7 @@ mod tests {
         );
 
         // Unstarring her last item drops the feed for anna only.
-        db.set_starred(anna, a1, false).unwrap();
+        db.set_starred(anna, a1, false, 0).unwrap();
         assert!(db.feeds(anna).unwrap().iter().all(|f| f.id != "a"));
         assert_eq!(
             db.items(chris, &q())
@@ -2068,7 +2397,7 @@ mod tests {
         db.upsert_items(A, 0, &[item("1", Some(1)), item("2", Some(2))])
             .unwrap();
         let starred = db.items(user, &q()).unwrap().items[0].id;
-        db.set_starred(user, starred, true).unwrap();
+        db.set_starred(user, starred, true, 0).unwrap();
         db.record_fetch(
             A,
             1,
@@ -2099,7 +2428,7 @@ mod tests {
         assert!(!db.feeds(user).unwrap()[0].archived);
 
         db.sync(&config("")).unwrap();
-        db.set_starred(user, starred, false).unwrap();
+        db.set_starred(user, starred, false, 0).unwrap();
         assert!(db.feeds(user).unwrap().is_empty());
         assert_eq!(db.counts().unwrap().items, 0);
         let sources: i64 = db
@@ -2114,7 +2443,7 @@ mod tests {
         let (mut db, chris, anna) = two_users();
         db.upsert_items(A, 0, &[item("a1", Some(1))]).unwrap();
         let a1 = db.items(anna, &q()).unwrap().items[0].id;
-        db.set_starred(anna, a1, true).unwrap();
+        db.set_starred(anna, a1, true, 0).unwrap();
         db.add_device(anna, "phone", "h1", 0).unwrap();
         db.add_device(chris, "laptop", "h2", 0).unwrap();
 
@@ -2122,7 +2451,7 @@ mod tests {
         db.sync(&config(&only_chris)).unwrap();
         assert!(db.user("anna").unwrap().is_none());
         assert_eq!(db.authenticate("h1", 1).unwrap(), None);
-        assert_eq!(db.devices().unwrap().len(), 1);
+        assert_eq!(db.devices(None).unwrap().len(), 1);
         let states: i64 = db
             .conn
             .query_row("SELECT COUNT(*) FROM item_state", [], |r| r.get(0))
@@ -2148,13 +2477,13 @@ mod tests {
         assert!(db.authenticate("h1", 100).unwrap().unwrap().admin);
         assert_eq!(db.authenticate("nope", 100).unwrap(), None);
         db.authenticate("h2", 130).unwrap();
-        let devices = db.devices().unwrap();
+        let devices = db.devices(None).unwrap();
         assert_eq!(
             (devices[0].user.as_str(), devices[0].last_seen),
             ("anna", Some(100))
         );
-        assert!(db.remove_device("phone").unwrap());
-        assert!(!db.remove_device("phone").unwrap());
+        assert!(db.remove_device("phone", None).unwrap());
+        assert!(!db.remove_device("phone", None).unwrap());
         assert_eq!(db.static_token_user(None).unwrap().unwrap().name, "chris");
         let anna = db.static_token_user(Some("anna")).unwrap().unwrap();
         assert_eq!((anna.name.as_str(), anna.admin), ("anna", false));
@@ -2209,7 +2538,7 @@ mod tests {
             .collect();
         db.upsert_items(A, 0, &many).unwrap();
         let oldest = db.items(chris, &q()).unwrap().items.last().unwrap().id;
-        db.set_starred(anna, oldest, true).unwrap();
+        db.set_starred(anna, oldest, true, 0).unwrap();
         db.prune(A, 3, None).unwrap();
         let left = db.items(chris, &q()).unwrap().items;
         assert_eq!(left.len(), 4, "3 newest + one anna starred");
@@ -2282,7 +2611,7 @@ mod tests {
         db.upsert_items(A, 0, &items).unwrap();
         let page = db.items(chris, &q()).unwrap().items;
         let old_starred = page.last().unwrap().id; // published 0
-        db.set_starred(anna, old_starred, true).unwrap();
+        db.set_starred(anna, old_starred, true, 0).unwrap();
         // Older than 300 goes, unless starred; the count limit still applies.
         assert_eq!(db.prune(A, 500, Some(300)).unwrap(), 2);
         let left: Vec<_> = db
@@ -2316,7 +2645,7 @@ mod tests {
             .find(|i| i.media.is_some())
             .unwrap()
             .id;
-        db.set_read(chris, newest_episode, true).unwrap();
+        db.set_read(chris, newest_episode, true, 0).unwrap();
         let counts = |user| {
             let feed = db
                 .feeds(user)
@@ -2328,6 +2657,275 @@ mod tests {
         };
         assert_eq!(counts(chris), (4, 3, 3, 2));
         assert_eq!(counts(anna), (4, 3, 4, 3), "read state is per user");
+    }
+
+    fn episode(guid: &str, published: i64) -> NewItem {
+        NewItem {
+            media: Some(Media::default()),
+            ..item(guid, Some(published))
+        }
+    }
+
+    const NOW: i64 = 4_000_000_000;
+
+    /// What changed for `user` since `since`, which moves on to the answer's
+    /// `next`.
+    fn sync(db: &Db, user: i64, since: &mut String) -> Changes {
+        let changes = db.changes(user, Some(since), None, NOW).unwrap();
+        since.clone_from(&changes.next);
+        changes
+    }
+
+    fn ids(changes: &Changes) -> Vec<i64> {
+        changes.items.iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn reports_what_changed() {
+        let (mut db, chris, anna) = two_users();
+        let start = |db: &Db, user| {
+            let start = db.changes(user, None, None, NOW).unwrap();
+            assert!(start.items.is_empty() && !start.reset && !start.more);
+            start.next
+        };
+        let (mut c, mut a) = (start(&db, chris), start(&db, anna));
+        assert_eq!(ids(&sync(&db, chris, &mut c)), [0; 0], "nothing yet");
+
+        // New items, for those who follow the feed.
+        let a_url = db.feeds(chris).unwrap()[0].url.clone();
+        let both = [episode("a1", 1), episode("a2", 2)];
+        db.upsert_items(&a_url, 1, &both).unwrap();
+        let news = sync(&db, chris, &mut c);
+        let [a1, a2] = ids(&news)[..] else {
+            panic!("{news:?}")
+        };
+        assert_eq!(ids(&sync(&db, anna, &mut a)), [a1, a2]);
+        // Fetched again unchanged: nothing to say.
+        db.upsert_items(&a_url, 2, &both).unwrap();
+        assert_eq!(ids(&sync(&db, chris, &mut c)), [0; 0]);
+
+        // State is the user's own, and told once however often it changed.
+        db.set_read(chris, a1, true, 10).unwrap();
+        db.set_position(chris, a1, 30, 10).unwrap();
+        db.set_starred(chris, a1, true, 10).unwrap();
+        let mine = sync(&db, chris, &mut c);
+        assert_eq!(ids(&mine), [a1]);
+        let one = &mine.items[0];
+        assert!(one.read && one.starred && one.position == 30);
+        assert_eq!(one.content, None);
+        assert_eq!(mine.queue, None);
+        assert_eq!(ids(&sync(&db, anna, &mut a)), [0; 0]);
+        // Set to what it was: no change.
+        db.set_starred(chris, a1, true, 11).unwrap();
+        assert_eq!(ids(&sync(&db, chris, &mut c)), [0; 0]);
+
+        // The item and its state both changed: still listed once.
+        let mut edited = episode("a1", 1);
+        edited.title = "edited".into();
+        db.upsert_items(&a_url, 3, &[edited]).unwrap();
+        db.set_starred(chris, a1, false, 12).unwrap();
+        assert_eq!(ids(&sync(&db, chris, &mut c)), [a1]);
+
+        // Up Next, and an episode leaving it when read.
+        db.set_queue(chris, &[a2, a1], 20).unwrap();
+        assert_eq!(sync(&db, chris, &mut c).queue, Some(vec![a2, a1]));
+        db.set_read(chris, a2, true, 21).unwrap();
+        let after = sync(&db, chris, &mut c);
+        assert_eq!((ids(&after), after.queue), (vec![a2], Some(vec![a1])));
+        assert_eq!(sync(&db, anna, &mut a).queue, None);
+
+        // Marking lists read.
+        assert_eq!(db.mark_feed_read(anna, "a", 5).unwrap(), Some(2));
+        let mut read = ids(&sync(&db, anna, &mut a));
+        read.sort_unstable();
+        assert_eq!(read, [a1, a2]);
+
+        // Pruned.
+        db.set_queue(chris, &[], 30).unwrap();
+        sync(&db, chris, &mut c);
+        db.prune(&a_url, 1, None).unwrap();
+        assert_eq!(sync(&db, chris, &mut c).removed, [a1]);
+        assert_eq!(sync(&db, anna, &mut a).removed, [a1]);
+    }
+
+    #[test]
+    fn changes_come_in_pages() {
+        let (mut db, chris, _) = two_users();
+        let mut since = db.changes(chris, None, None, NOW).unwrap().next;
+        let url = db.feeds(chris).unwrap()[0].url.clone();
+        let items: Vec<_> = (0..5).map(|n| item(&format!("p{n}"), Some(n))).collect();
+        db.upsert_items(&url, 1, &items).unwrap();
+        let mut sizes = Vec::new();
+        loop {
+            let page = db.changes(chris, Some(&since), Some(2), NOW).unwrap();
+            sizes.push(page.items.len());
+            since = page.next;
+            if !page.more {
+                break;
+            }
+        }
+        assert_eq!(sizes, [2, 2, 1]);
+        assert!(sync(&db, chris, &mut since).items.is_empty());
+        let bad = db.changes(chris, Some("yesterday"), None, NOW).unwrap_err();
+        assert!(bad.is::<BadCursor>());
+    }
+
+    #[test]
+    fn starts_over_when_changes_cant_be_told() {
+        const ONE: &str = "[feeds.a]\nurl = \"https://a.example/\"\n[users.chris]\nadmin = true\n";
+        const ANNA_TOO: &str = "[users.anna.feeds.b]\nurl = \"https://b.example/\"\n";
+        let mut db = Db::open_in_memory().unwrap();
+        db.sync(&config(&format!("{ONE}{ANNA_TOO}"))).unwrap();
+        db.upsert_items("https://b.example/", 1, &[item("b1", Some(1))])
+            .unwrap();
+        let chris = db.user("chris").unwrap().unwrap().id;
+        let anna = db.user("anna").unwrap().unwrap().id;
+        let mut c = db.changes(chris, None, None, NOW).unwrap().next;
+        let mut a = db.changes(anna, None, None, NOW).unwrap().next;
+
+        // A restart with the same feeds is nothing new.
+        db.sync(&config(&format!("{ONE}{ANNA_TOO}"))).unwrap();
+        assert!(!sync(&db, chris, &mut c).reset);
+
+        // Chris follows a feed Anna already did: its items are old.
+        let shared = "[feeds.a]\nurl = \"https://a.example/\"\n[feeds.b]\nurl = \"https://b.example/\"\n\
+             [users.chris]\nadmin = true\n[users.anna]\n";
+        db.sync(&config(shared)).unwrap();
+        assert!(sync(&db, chris, &mut c).reset);
+        assert!(!sync(&db, chris, &mut c).reset, "and goes on from there");
+        assert!(!sync(&db, anna, &mut a).reset, "hers are the same");
+
+        // Too long ago: a removed item is forgotten by then.
+        let before = c.clone();
+        db.prune("https://b.example/", 0, None).unwrap();
+        assert_eq!(sync(&db, chris, &mut c).removed.len(), 1);
+        db.forget_removed(NOW).unwrap();
+        assert!(!sync(&db, chris, &mut c).reset, "this one heard of it");
+        assert!(sync(&db, chris, &mut before.clone()).reset);
+
+        // A database from before `since`, which has yet to count that far...
+        let (seq, _) = parse_cursor(&c).unwrap();
+        let ahead = format!("{}.{NOW}", seq + 2);
+        assert!(sync(&db, chris, &mut ahead.clone()).reset);
+        // ... and once it has, with changes newer than the client's copy.
+        db.upsert_items(
+            "https://b.example/",
+            1,
+            &[item("x", None), item("y", None), item("z", None)],
+        )
+        .unwrap();
+        assert!(sync(&db, chris, &mut format!("{}.1", seq + 2)).reset);
+
+        // A user's changes go with them.
+        db.set_starred(anna, sync_first(&db, anna), true, 1)
+            .unwrap();
+        db.sync(&config(ONE)).unwrap();
+        let left: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM changes WHERE user_id = ?1",
+                [anna],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Any item the user has.
+    fn sync_first(db: &Db, user: i64) -> i64 {
+        db.items(user, &q()).unwrap().items[0].id
+    }
+
+    #[test]
+    fn an_unstarred_item_of_a_removed_feed_is_gone() {
+        let (mut db, chris, anna) = two_users();
+        let url = db.feeds(chris).unwrap()[0].url.clone();
+        db.upsert_items(&url, 1, &[item("a1", Some(1))]).unwrap();
+        let a1 = sync_first(&db, chris);
+        db.set_starred(chris, a1, true, 1).unwrap();
+        // Chris no longer follows it, Anna still does.
+        db.sync(&config(&format!(
+            "[users.chris]\nadmin = true\n[users.anna.feeds.a]\nurl = {url:?}\n"
+        )))
+        .unwrap();
+        let mut c = db.changes(chris, None, None, NOW).unwrap().next;
+        let mut a = db.changes(anna, None, None, NOW).unwrap().next;
+        db.set_starred(chris, a1, false, 2).unwrap();
+        assert_eq!(sync(&db, chris, &mut c).removed, [a1]);
+        assert_eq!(sync(&db, anna, &mut a).removed, [0; 0]);
+        // What happens to it now is none of Chris's business.
+        let mut edited = item("a1", Some(1));
+        edited.title = "edited".into();
+        db.upsert_items(&url, 2, &[edited]).unwrap();
+        let changes = sync(&db, chris, &mut c);
+        assert!(changes.items.is_empty() && changes.removed.is_empty());
+        assert_eq!(ids(&sync(&db, anna, &mut a)), [a1]);
+    }
+
+    #[test]
+    fn older_changes_lose_to_newer_ones() {
+        let (mut db, chris, anna) = two_users();
+        let url = db.feeds(chris).unwrap()[0].url.clone();
+        db.upsert_items(&url, 1, &[episode("a1", 1), episode("a2", 2)])
+            .unwrap();
+        let [a2, a1] = db
+            .items(chris, &q())
+            .unwrap()
+            .items
+            .iter()
+            .filter(|i| i.media.is_some())
+            .map(|i| i.id)
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("two episodes")
+        };
+        let state = |db: &Db| {
+            let i = db.item(chris, a1).unwrap().unwrap();
+            (i.read, i.starred, i.position)
+        };
+
+        // Played to 900 at home at 100, then the phone sends where it was at
+        // 50. It is answered as done: there is nothing for it to fix.
+        assert!(db.set_position(chris, a1, 900, 100).unwrap());
+        assert!(db.set_position(chris, a1, 60, 50).unwrap());
+        assert_eq!(state(&db), (false, false, 900));
+        assert!(db.set_position(chris, a1, 950, 100).unwrap(), "a tie wins");
+        assert!(db.set_position(chris, a1, 0, 110).unwrap(), "starting over");
+        assert_eq!(state(&db), (false, false, 0));
+
+        // Each part has its own time.
+        assert!(db.set_read(chris, a1, true, 60).unwrap());
+        assert!(db.set_starred(chris, a1, true, 70).unwrap());
+        assert!(db.set_starred(chris, a1, false, 65).unwrap());
+        assert!(db.set_read(chris, a1, false, 59).unwrap());
+        assert_eq!(state(&db), (true, true, 0));
+        assert!(!db.set_read(chris, 99, true, 1).unwrap(), "no such item");
+        // Another user's times are their own.
+        assert!(db.set_read(anna, a1, false, 1).unwrap());
+
+        // Marking a list read is a change like any other.
+        db.mark_read(chris, &q(), None, 200).unwrap();
+        db.set_read(chris, a2, false, 150).unwrap();
+        assert!(db.item(chris, a2).unwrap().unwrap().read);
+        db.set_read(chris, a2, false, 201).unwrap();
+        db.mark_feed_read(chris, "a", 300).unwrap();
+        db.set_read(chris, a2, false, 250).unwrap();
+        assert!(db.item(chris, a2).unwrap().unwrap().read);
+
+        // The queue: a list made before the one stored is ignored, and one
+        // made before an episode was finished doesn't bring it back.
+        let queue = |items: Vec<Item>| items.iter().map(|i| i.id).collect::<Vec<_>>();
+        db.set_read(chris, a1, false, 400).unwrap();
+        db.set_read(chris, a2, false, 400).unwrap();
+        assert_eq!(queue(db.set_queue(chris, &[a1], 500).unwrap()), [a1]);
+        assert_eq!(queue(db.set_queue(chris, &[a2], 450).unwrap()), [a1]);
+        db.set_read(chris, a1, true, 600).unwrap();
+        assert_eq!(queue(db.set_queue(chris, &[a1, a2], 550).unwrap()), [a2]);
+        assert_eq!(
+            queue(db.set_queue(chris, &[a1, a2], 650).unwrap()),
+            [a1, a2],
+            "queued again on purpose"
+        );
     }
 
     #[test]
@@ -2349,7 +2947,7 @@ mod tests {
             .collect();
         let (newest, oldest) = (ids[0], ids[3]);
 
-        let queued = db.set_queue(chris, &[oldest, newest]).unwrap();
+        let queued = db.set_queue(chris, &[oldest, newest], 0).unwrap();
         assert_eq!(
             queued.iter().map(|i| i.id).collect::<Vec<_>>(),
             [oldest, newest]
@@ -2366,7 +2964,7 @@ mod tests {
         assert!(db.item(chris, oldest).unwrap().is_some());
 
         // Emptied, it can be pruned.
-        db.set_queue(chris, &[]).unwrap();
+        db.set_queue(chris, &[], 0).unwrap();
         assert_eq!(db.prune(A, 2, None).unwrap(), 1);
         assert!(db.item(chris, oldest).unwrap().is_none());
     }
@@ -2595,7 +3193,7 @@ mod tests {
         db.upsert_items(A, 0, &[item("a1", Some(1)), item("a2", Some(2))])
             .unwrap();
         let a1 = db.items(chris, &q()).unwrap().items[1].id;
-        db.set_starred(chris, a1, true).unwrap();
+        db.set_starred(chris, a1, true, 0).unwrap();
         let unstarred = ItemQuery {
             starred: Some(false),
             ..q()
@@ -2606,7 +3204,7 @@ mod tests {
             let name = db.add_device(chris, "pc", &format!("h{n}"), 0).unwrap();
             assert_eq!(&name, expected);
         }
-        assert!(db.remove_device("pc-2").unwrap());
+        assert!(db.remove_device("pc-2", None).unwrap());
         assert_eq!(
             db.add_device(chris, "pc", "h9", 0).unwrap(),
             "pc-2",
@@ -2771,7 +3369,7 @@ mod bench {
         let u = db.user("u1").unwrap().unwrap().id;
         let t = Instant::now();
         for i in 0..20_000 {
-            db.set_read(u, i * 5 + 1, true).unwrap();
+            db.set_read(u, i * 5 + 1, true, 0).unwrap();
         }
         println!("set_read 20k items: {:?}", t.elapsed());
         let time = |name: &str, f: &mut dyn FnMut()| {
@@ -2903,7 +3501,7 @@ mod bench {
             .unwrap();
         });
         time("mark feed read", &mut || {
-            db.mark_feed_read(u, "f3").unwrap();
+            db.mark_feed_read(u, "f3", 0).unwrap();
         });
         time("prune feed", &mut || {
             db.prune("https://f9.example/", 500, None).unwrap();

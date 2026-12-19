@@ -114,7 +114,9 @@ pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
-    let counts = state.read(|db| db.counts()).await?;
+    let (counts, (moved_feeds, gone_feeds)) = state
+        .read(|db| Ok((db.counts()?, db.moved_and_gone()?)))
+        .await?;
     Ok(Json(Status {
         feeds: counts.feeds,
         archived_feeds: counts.archived_feeds,
@@ -123,6 +125,8 @@ async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
         users: counts.users,
         devices: counts.devices,
         pending_pairings: u32::try_from(state.pairings.count(now())).unwrap_or(u32::MAX),
+        moved_feeds,
+        gone_feeds,
     }))
 }
 
@@ -131,7 +135,7 @@ async fn users(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<UserInf
 }
 
 async fn devices(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<Device>>> {
-    Ok(Json(state.read(|db| db.devices()).await?))
+    Ok(Json(state.read(|db| db.devices(None)).await?))
 }
 
 /// The named user, or the only user when none is named.
@@ -179,7 +183,9 @@ async fn remove_device(
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult<StatusCode> {
     let target = name.clone();
-    let removed = state.write(move |db| db.remove_device(&target)).await?;
+    let removed = state
+        .write(move |db| db.remove_device(&target, None))
+        .await?;
     if removed {
         tracing::info!("revoked device {name:?}");
     }
@@ -514,6 +520,7 @@ mod tests {
             total: 0,
             last_fetched: None,
             last_error: None,
+            moved_to: None,
             archived,
             image: None,
             medium: None,

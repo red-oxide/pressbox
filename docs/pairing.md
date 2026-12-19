@@ -19,7 +19,8 @@ Every client gets its own token, and only its SHA-256 is stored. To pair:
 
 `pressboxctl devices` lists devices with their user and when each was last seen;
 `pressboxctl revoke <name>` locks one out, and a client can sign itself out with
-`DELETE /api/v1/me`. For a client that cannot pair (a script, say),
+`DELETE /api/v1/me`, or another of its user's devices with
+`DELETE /api/v1/devices/<name>`. For a client that cannot pair (a script, say),
 `pressboxctl add-device <name> --user <user>` prints a token. `pressbox whoami`
 shows which user and device a machine is signed in as, and the server's version.
 

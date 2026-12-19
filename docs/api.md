@@ -21,16 +21,19 @@ seconds.
 | GET | `/api/v1/pair/{poll_id}` | | 202 pending; `{token, name}` once; 404 |
 | GET | `/api/v1/me` | | `{user, admin, device}` |
 | DELETE | `/api/v1/me` | | 204; revokes the token sent, 400 for the static token |
+| GET | `/api/v1/devices` | | `[{name, user, created, last_seen}]`; everyone's for admins |
+| DELETE | `/api/v1/devices/{name}` | | 204; 404 if it isn't yours, unless admin |
 | GET | `/api/v1/feeds` | | `[Feed]` |
 | GET | `/api/v1/items` | `feed`, `tag`, `unread`, `starred`, `media`, `in_progress`, `q`, `limit`, `cursor` | `{items, next_cursor}` |
+| GET | `/api/v1/changes` | `since`, `limit` | `{items, removed, queue?, next, more, reset}` |
 | GET | `/api/v1/items/{id}` | | `Item` with `content` |
-| PUT | `/api/v1/items/{id}/read` | `{"value": bool}` | 204 |
-| PUT | `/api/v1/items/{id}/starred` | `{"value": bool}` | 204 |
-| PUT | `/api/v1/items/{id}/position` | `{"position": seconds}` | 204 |
+| PUT | `/api/v1/items/{id}/read` | `{"value": bool}`, optional `at` | 204 |
+| PUT | `/api/v1/items/{id}/starred` | `{"value": bool}`, optional `at` | 204 |
+| PUT | `/api/v1/items/{id}/position` | `{"position": seconds}`, optional `at` | 204 |
 | GET | `/api/v1/items/{id}/chapters` | | `{chapters: [Chapter]}`; 404 if none; 502 if unreachable or unreadable |
 | GET | `/api/v1/items/{id}/transcript` | | `{segments: [Segment]}`; 404 if none; 502 if unreachable or unreadable |
 | GET | `/api/v1/queue` | | `{items}` |
-| PUT | `/api/v1/queue` | `{"ids": [id]}` | `{items}`; 400 over 500 |
+| PUT | `/api/v1/queue` | `{"ids": [id]}`, optional `at` | `{items}`; 400 over 500 |
 | POST | `/api/v1/feeds/{id}/read-all` | | `{"updated": n}` |
 | POST | `/api/v1/items/read-all` | the list's filters, optional `from` item id | `{"updated": n}` |
 | POST | `/api/v1/refresh` | | 202 |
@@ -55,6 +58,9 @@ list it goes.
 last minute (ten minutes for a feed whose last fetch failed), so asking often
 doesn't hammer the feeds' servers.
 
+A feed has `moved_to` when its server says it moved for good: the address to put
+in the configuration. It is still fetched meanwhile.
+
 `unread=false` lists only read items. `POST /api/v1/items/read-all` marks read
 every item a list shows, however many pages it has: its body takes the same
 filters as `GET /api/v1/items` (`feed`, `tag`, `unread`, `starred`, `q`), and
@@ -66,7 +72,8 @@ one for 15 minutes without being fetched again. Requests for the same file that
 arrive together share one fetch.
 
 `DELETE /api/v1/me` is for signing out: it revokes the device whose token it is
-sent with, which then gets 401s like any revoked device.
+sent with, which then gets 401s like any revoked device. `DELETE /api/v1/devices/{name}` does the same to another device, a lost phone say: one of
+the user's own, or anyone's for an admin.
 
 Responses are compressed (gzip or brotli) when the request's `Accept-Encoding`
 allows it.
@@ -75,6 +82,37 @@ allows it.
 words and 500 characters, or the request is a 400. With `q`, `unread` is usually
 left out so read items are found too. Breaking changes will go to a new version
 (`/api/v2/`), served alongside `v1` for a while.
+
+### Syncing
+
+A client that keeps its own copy of the items asks what changed rather than
+fetching its lists again:
+
+1. `GET /api/v1/changes` without `since`, and keep the `next` it answers.
+1. Fetch the lists.
+1. From then on, `GET /api/v1/changes?since=<next>`, keeping the new `next` each
+   time. While `more` is true, ask again right away.
+
+`items` has every item that is new, was updated by its feed, or whose read,
+starred or position changed, as it is now and as in lists (without `content`).
+`removed` has the ids of items that are gone, pruned ones included; some may be
+ones the client never had. `queue` is there when Up Next changed, with its item
+ids in order. A client's own changes come back to it too. `limit` is how many
+changes to answer with, 200 by default and at most 500. `next` is opaque.
+
+When `reset` is true the server can't tell what changed: it has been more than 30
+days, the user's feeds changed, or the database was restored from a backup. Fetch
+the lists again, drop what isn't in them, and go on from `next`. Feeds, their unread
+counts and their errors still come from `GET /api/v1/feeds`.
+
+Read, starred, position and queue writes can say when the user made the change,
+in `at`. One older than what the server has is ignored, though still answered as
+if it was done, so a client coming back online can send everything it kept
+without undoing newer changes from elsewhere. Read, starred and position each
+have their own time, and on a tie the later write wins. Without `at` a change is
+made now, and an `at` in the future counts as now. For the queue, `at` is when
+the list was made: episodes marked read since are left out, and the answer is the
+queue as it then is.
 
 ### Podcasts
 
@@ -90,8 +128,8 @@ clients can tell podcasts from news.
 
 `position` is where this user stopped playing, in seconds; it is left out
 when 0. Clients save it with `PUT /api/v1/items/{id}/position` every so often
-while playing and when pausing or stopping, and the last write wins. When an
-episode is finished, clients mark it read and set its position to 0.
+while playing and when pausing or stopping. When an episode is finished, clients
+mark it read and set its position to 0.
 `in_progress=true` lists unread items with a saved position (started, not
 finished); `media=true` lists only items with media, and `media=false` only
 items without.
