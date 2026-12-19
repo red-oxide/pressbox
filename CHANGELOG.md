@@ -62,8 +62,8 @@ own releases.
 ### Clients
 
 - The desktop and terminal clients show the server's own error message, such as
-  "pairing is turned off on this server", instead of only `server returned 403
-  Forbidden`. When pairing is off, they point to `pressboxctl add-device`.
+  "pairing is turned off on this server", instead of only the HTTP status. When
+  pairing is off, they point to `pressboxctl add-device`.
 
 ### Desktop client
 
