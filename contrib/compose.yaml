@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: 2026 Chris Palmer <chris@red-oxide.org>
+# SPDX-License-Identifier: GPL-3.0-only
+
+# pressbox with `podman compose up -d`, or another compose tool. Put
+# pressbox.toml beside this file; see docs/manual.md.
+services:
+  pressbox:
+    image: ghcr.io/red-oxide/pressbox:latest
+    container_name: pressbox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8470:8470"
+    volumes:
+      - ./pressbox.toml:/etc/pressbox/pressbox.toml:ro,Z
+      - pressbox-data:/var/lib/pressbox
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges
+    healthcheck:
+      test: ["CMD", "pressboxctl", "status"]
+      interval: 30s
+
+volumes:
+  pressbox-data:

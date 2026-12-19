@@ -1,7 +1,7 @@
 +++
 title = "API"
 description = "The HTTP API every client uses, and its OpenAPI description."
-weight = 4
+weight = 5
 template = "reference.html"
 
 [extra]

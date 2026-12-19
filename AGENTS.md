@@ -17,8 +17,10 @@ Instructions for coding agents working in this repository. The README and
 - `clients/iced`: desktop client (iced), package `pressbox-iced`
 - `modules/`: the NixOS module (`services.pressbox`) and Home Manager module
   (`programs.pressbox`)
-- `nix/`: flake parts (packages, checks, dev shell), loaded through devfmt's
-  `mkFlake` and `importTree`
+- `contrib/`: what `docs/manual.md` has people without NixOS copy. CI runs these
+  files (`.github/workflows/image.yml`), and a test parses `pressbox.toml`.
+- `nix/`: flake parts (packages, container image, checks, dev shell), loaded
+  through devfmt's `mkFlake` and `importTree`
 - `site/`: the website (pressbox.red-oxide.org), Zola with the rivet theme as a
   submodule. Its guide is written for the site; its reference pages render
   `docs/*.md` from GitHub, so `docs/` stays the only copy. `just site-serve`
@@ -62,6 +64,9 @@ the dev shell.
   too when a route is added or its behavior changes.
 - **Database schema.** Change it only by appending a migration to the list in
   `crates/pressboxd/src/db.rs`. Never edit an existing migration.
+- **Configuration keys.** If you add or change a key in
+  `crates/pressboxd/src/config.rs`, update `contrib/pressbox.toml` and the table
+  in `docs/manual.md`.
 - **Module options.** If you add or change an option in `modules/`, update
   `docs/server.md` or `docs/clients.md` to match, and the guide in
   `site/content/guide/` where it shows the option.

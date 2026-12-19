@@ -11,7 +11,8 @@ SPDX-License-Identifier: GPL-3.0-only
 
 pressbox's server, `pressboxd`, is installed with its NixOS module. You need a
 NixOS host with flakes enabled that your devices can reach: a home server, a
-VPS, or a machine on your tailnet.
+VPS, or a machine on your tailnet. On anything else, see
+[Without NixOS](#without-nixos).
 
 ## Add the flake
 
@@ -138,3 +139,25 @@ Android clients but not the iPhone app unless the address is on the local
 network.
 
 Whichever you choose, `curl https://<your server>/health` should answer `ok`.
+
+## Without NixOS
+
+The server also comes as a container image, `ghcr.io/red-oxide/pressbox`, for
+Podman or any other OCI runtime. Copy the
+[example pressbox.toml](https://github.com/red-oxide/pressbox/blob/master/contrib/pressbox.toml),
+put your feeds in it, set `listen = "0.0.0.0:8470"`, and run:
+
+```sh
+podman run -d --name pressbox \
+  -p 127.0.0.1:8470:8470 \
+  -v ./pressbox.toml:/etc/pressbox/pressbox.toml:ro,Z \
+  -v pressbox-data:/var/lib/pressbox \
+  ghcr.io/red-oxide/pressbox:latest
+
+podman exec pressbox pressboxctl status
+```
+
+[Server (other systems)](@/reference/manual.md) covers running it as a systemd
+service, with compose, or without a container, and every key of `pressbox.toml`.
+Where the rest of this guide says `sudo pressboxctl`, use
+`podman exec pressbox pressboxctl`.

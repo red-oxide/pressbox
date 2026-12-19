@@ -8,8 +8,8 @@ SPDX-License-Identifier: GPL-3.0-only
 # pressbox
 
 A self-hosted RSS/Atom/JSON Feed aggregator. You declare feeds (and the people
-using them) in your NixOS configuration, a small Rust server polls them, and
-terminal and desktop clients on NixOS, an
+using them) in your NixOS configuration, or in a TOML file for the container
+image, a small Rust server polls them, and terminal and desktop clients, an
 [iPhone app](https://github.com/red-oxide/pressbox-darwin) and an
 [Android app](https://github.com/red-oxide/pressbox-android) share read and
 starred state through its API. Each client is paired with a short code; there is
@@ -39,6 +39,7 @@ NixOS config ──▶ pressbox.toml ──▶ pressboxd ──▶ SQLite (items
 | Apple app | [pressbox-darwin](https://github.com/red-oxide/pressbox-darwin) | SwiftUI client (iPhone), in its own repo |
 | Android app | [pressbox-android](https://github.com/red-oxide/pressbox-android) | Jetpack Compose client, in its own repo |
 | NixOS module | `modules/nixos.nix` | `services.pressbox` |
+| Container image | `nix/image.nix` | `ghcr.io/red-oxide/pressbox` |
 | Home Manager module | `modules/home-manager.nix` | `programs.pressbox` |
 
 ## Documentation
@@ -48,6 +49,8 @@ installing the server and setting up each client. The same reference is here:
 
 - [Server (NixOS)](./docs/server.md): installing, feeds, users, options, how
   feeds are fetched, systemd
+- [Server (other systems)](./docs/manual.md): `pressbox.toml`, the container
+  image, a systemd unit
 - [Pairing devices](./docs/pairing.md): giving each client its own token
 - [pressboxctl](./docs/pressboxctl.md): the admin CLI on the server
 - [Clients (Home Manager)](./docs/clients.md): the terminal and desktop clients
@@ -102,15 +105,18 @@ pressbox/
 ├── modules/
 │   ├── nixos.nix                  services.pressbox (AGPL-3.0-only)
 │   └── home-manager.nix           programs.pressbox
+├── contrib/                       for servers not on NixOS: example pressbox.toml,
+│                                  systemd unit, Quadlet, compose file
 ├── nix/                           flake-parts modules, loaded by devfmt
 │   ├── rust.nix                   Rust toolchain (fenix) and crane
 │   ├── packages.nix               pressboxd, pressbox, pressbox-iced (crane), Clippy
+│   ├── image.nix                  the server as an OCI image
 │   ├── modules.nix                exports the NixOS and Home Manager modules
 │   ├── checks.nix                 module checks, NixOS VM test, reuse lint
 │   └── devshell.nix               nix develop
 ├── assets/                        logo and app icon (CC-BY-SA-4.0)
 ├── LICENSES/                      license texts (REUSE)
-├── .github/workflows/             flake check, cargo-deny, lock updates
+├── .github/workflows/             flake check, cargo-deny, image, lock updates
 ├── flake.nix, Cargo.toml, REUSE.toml, justfile
 ├── docs/                          user documentation: server, pairing, clients, API
 │                                  (and openapi.json, generated)
@@ -150,14 +156,11 @@ Changes are recorded in [CHANGELOG.md](CHANGELOG.md), and what's planned in the
 `version` in `Cargo.toml`, moves the changelog's entries under the new version
 with the date, and is tagged `vX.Y.Z`: once that's committed and pushed,
 `just release` checks the dated entry, runs `just verify`, then tags, pushes the
-tag and publishes the GitHub release with that entry as its notes.
+tag and publishes the GitHub release with that entry as its notes. The tag also
+has CI publish the container image.
 
-To run the server locally, write a `pressbox.toml` (same keys as the module
-generates: `listen`, `database`, `refresh_interval`, `max_items_per_feed`,
-`max_age_days`, `behind_proxy`, `fetch_private_addresses`, `control_socket`,
-`backup_dir`, `token_file`, `[feeds.<id>]` with `url`, `title`, `tags`,
-`refresh_interval`, `full_text`, and `[users.<name>]` with `admin` and
-`[users.<name>.feeds.<id>]`) and run `just server` (or
+To run the server locally, copy [`contrib/pressbox.toml`](contrib/pressbox.toml)
+to `pressbox.toml` and run `just server` (or
 `cargo run -p pressboxd -- -c pressbox.toml`). The control socket defaults to
 `pressbox.sock` next to the database: `just ctl -s ./pressbox.sock status`.
 `just tui` and `just gui` run the terminal and desktop clients the same way.

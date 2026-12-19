@@ -24,6 +24,8 @@ _: {
           ../Cargo.lock
           # pressboxd's tests compare it with the API.
           ../docs/openapi.json
+          # And check that the example configuration is valid.
+          ../contrib/pressbox.toml
           (craneLib.fileset.commonCargoSources ../crates)
           (craneLib.fileset.commonCargoSources ../clients/tui)
           (craneLib.fileset.commonCargoSources ../clients/iced)

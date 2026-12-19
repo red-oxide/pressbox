@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `pressboxctl`: manage a running pressboxd through its control socket,
-//! find a site's feeds, and convert OPML subscription lists to Nix.
+//! find a site's feeds, and convert OPML subscription lists to Nix or TOML.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -22,8 +22,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 /// Manage a running pressboxd.
 ///
-/// Commands other than `discover` and `opml-to-nix` talk to pressboxd's
-/// control socket, which only root and the service user can open.
+/// Commands other than `discover`, `opml-to-nix` and `opml-to-toml` talk to
+/// pressboxd's control socket, which only root and the service user can open.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -44,7 +44,7 @@ struct Args {
 enum Command {
     /// Feeds, items, users, devices and pending pairings at a glance.
     Status,
-    /// List users (declared in the NixOS config) and their devices.
+    /// List users (declared in the configuration) and their devices.
     Users,
     /// List paired devices.
     Devices {
@@ -88,10 +88,22 @@ enum Command {
     },
     /// Convert an OPML file (from another reader) to a Nix attrset for
     /// `services.pressbox.feeds`. Works offline.
-    OpmlToNix { file: PathBuf },
+    OpmlToNix {
+        /// The OPML file, or `-` for standard input.
+        file: PathBuf,
+    },
+    /// Convert an OPML file (from another reader) to `[feeds.*]` tables for
+    /// pressbox.toml. Works offline.
+    OpmlToToml {
+        /// The OPML file, or `-` for standard input.
+        file: PathBuf,
+    },
     /// Find the feeds a web page or site offers and print them as Nix for
     /// `services.pressbox.feeds`. Talks to the site, not to pressboxd.
     Discover {
+        /// Print them as `[feeds.*]` tables for pressbox.toml instead.
+        #[arg(long)]
+        toml: bool,
         /// A page of the site, its home page, or a feed URL.
         url: String,
     },
@@ -234,11 +246,12 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
             write!(out, "{}", ctl.call("GET", &path, None::<()>)?)?;
         }
         Command::OpmlToNix { file } => {
-            let text = std::fs::read_to_string(&file)
-                .with_context(|| format!("reading {}", file.display()))?;
-            write!(out, "{}", opml_to_nix(&text)?)?;
+            write!(out, "{}", opml_to_nix(&read_input(&file)?)?)?;
         }
-        Command::Discover { url } => {
+        Command::OpmlToToml { file } => {
+            write!(out, "{}", opml_to_toml(&read_input(&file)?)?)?;
+        }
+        Command::Discover { toml, url } => {
             let feeds = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
@@ -246,10 +259,23 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
             if feeds.is_empty() {
                 bail!("no feeds found at {url}");
             }
-            write!(out, "{}", discovered_to_nix(&feeds))?;
+            let found = if toml {
+                discovered_to_toml(&feeds)
+            } else {
+                discovered_to_nix(&feeds)
+            };
+            write!(out, "{found}")?;
         }
     }
     Ok(())
+}
+
+/// The text of `file`, or of standard input for `-`.
+fn read_input(file: &std::path::Path) -> Result<String> {
+    if file.as_os_str() == "-" {
+        return std::io::read_to_string(std::io::stdin()).context("reading standard input");
+    }
+    std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))
 }
 
 fn ago(ts: i64) -> String {
@@ -445,7 +471,9 @@ fn nix_attr(name: &str) -> String {
     }
 }
 
-fn opml_to_nix(text: &str) -> Result<String> {
+/// The feeds in an OPML file by the id each gets, without repeated URLs.
+/// A title the id already says is left out.
+fn opml_feeds_by_id(text: &str) -> Result<BTreeMap<String, OpmlFeed>> {
     let feeds = opml_feeds(text)?;
     if feeds.is_empty() {
         bail!("no feeds (outlines with xmlUrl) found");
@@ -472,15 +500,53 @@ fn opml_to_nix(text: &str) -> Result<String> {
             id = format!("{base}-{n}");
             n += 1;
         }
-        by_id.insert(id, feed);
+        let title = feed.title.filter(|t| slug(t) != id || t != &id);
+        by_id.insert(id, OpmlFeed { title, ..feed });
     }
+    Ok(by_id)
+}
+
+fn toml_string(s: &str) -> String {
+    toml::Value::from(s).to_string()
+}
+
+/// A `[feeds.<id>]` table for pressbox.toml. Ids are slugs, so they need no
+/// quoting.
+fn toml_feed(id: &str, url: &str, title: Option<&str>, tags: &[String]) -> String {
+    let mut out = format!("[feeds.{id}]\nurl = {}\n", toml_string(url));
+    if let Some(title) = title {
+        out.push_str(&format!("title = {}\n", toml_string(title)));
+    }
+    if !tags.is_empty() {
+        let tags: Vec<String> = tags.iter().map(|t| toml_string(t)).collect();
+        out.push_str(&format!("tags = [{}]\n", tags.join(", ")));
+    }
+    out
+}
+
+fn opml_to_toml(text: &str) -> Result<String> {
+    let mut out =
+        String::from("# Generated by `pressboxctl opml-to-toml`. Add to pressbox.toml.\n");
+    for (id, feed) in opml_feeds_by_id(text)? {
+        out.push('\n');
+        out.push_str(&toml_feed(
+            &id,
+            &feed.url,
+            feed.title.as_deref(),
+            &feed.tags,
+        ));
+    }
+    Ok(out)
+}
+
+fn opml_to_nix(text: &str) -> Result<String> {
+    let by_id = opml_feeds_by_id(text)?;
     let mut out = String::from(
         "# Generated by `pressboxctl opml-to-nix`. Use it as:\n#   services.pressbox.feeds = import ./feeds.nix;\n{\n",
     );
     for (id, feed) in by_id {
         let attr = nix_attr(&id);
-        let title = feed.title.filter(|t| slug(t) != id || t != &id);
-        if title.is_none() && feed.tags.is_empty() {
+        if feed.title.is_none() && feed.tags.is_empty() {
             out.push_str(&format!("  {attr} = {};\n", nix_string(&feed.url)));
             continue;
         }
@@ -488,7 +554,7 @@ fn opml_to_nix(text: &str) -> Result<String> {
             "  {attr} = {{\n    url = {};\n",
             nix_string(&feed.url)
         ));
-        if let Some(title) = title {
+        if let Some(title) = feed.title {
             out.push_str(&format!("    title = {};\n", nix_string(&title)));
         }
         if !feed.tags.is_empty() {
@@ -621,10 +687,10 @@ fn feed_links(html: &str, page_url: &str) -> Vec<String> {
     links
 }
 
-fn discovered_to_nix(feeds: &[Discovered]) -> String {
-    let mut out =
-        String::from("# Found by `pressboxctl discover`. Add to services.pressbox.feeds:\n");
+/// Each feed found with the id it gets.
+fn discovered_ids(feeds: &[Discovered]) -> Vec<(String, &Discovered)> {
     let mut ids = HashSet::new();
+    let mut named = Vec::new();
     for feed in feeds {
         let host = url::Url::parse(&feed.url)
             .ok()
@@ -643,6 +709,24 @@ fn discovered_to_nix(feeds: &[Discovered]) -> String {
             id = format!("{base}-{n}");
             n += 1;
         }
+        named.push((id, feed));
+    }
+    named
+}
+
+fn discovered_to_toml(feeds: &[Discovered]) -> String {
+    let mut out = String::from("# Found by `pressboxctl discover`. Add to pressbox.toml:\n");
+    for (id, feed) in discovered_ids(feeds) {
+        out.push_str(&format!("\n# {}\n", feed.format));
+        out.push_str(&toml_feed(&id, &feed.url, feed.title.as_deref(), &[]));
+    }
+    out
+}
+
+fn discovered_to_nix(feeds: &[Discovered]) -> String {
+    let mut out =
+        String::from("# Found by `pressboxctl discover`. Add to services.pressbox.feeds:\n");
+    for (id, feed) in discovered_ids(feeds) {
         out.push_str(&format!(
             "# {}\n{} = {{\n  url = {};\n",
             feed.format,
@@ -915,6 +999,8 @@ mod tests {
         std::fs::write(&file, OPML).unwrap();
         let nix = ctl(&["opml-to-nix", file.to_str().unwrap()]).unwrap();
         assert_eq!(nix, opml_to_nix(OPML).unwrap());
+        let toml = ctl(&["opml-to-toml", file.to_str().unwrap()]).unwrap();
+        assert_eq!(toml, opml_to_toml(OPML).unwrap());
         let missing = ctl(&["opml-to-nix", "/nonexistent.opml"]).unwrap_err();
         assert!(format!("{missing:#}").starts_with("reading /nonexistent.opml"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1024,6 +1110,8 @@ mod tests {
         );
 
         // A feed URL is its own answer.
+        let toml = ctl(&["discover", "--toml", &format!("{base}/posts.rss")]).unwrap();
+        assert!(toml.contains("\n[feeds."), "{toml}");
         let direct = ctl(&["discover", &format!("{base}/posts.rss")]).unwrap();
         assert_eq!(direct.matches("url =").count(), 1, "{direct}");
 
@@ -1093,6 +1181,26 @@ mod tests {
 }
 "#;
         assert_eq!(nix, expected);
+    }
+
+    #[test]
+    fn converts_to_toml() {
+        let toml = opml_to_toml(OPML).unwrap();
+        assert!(toml.contains(
+            "\n[feeds.hacker-news]\nurl = \"https://news.ycombinator.com/rss\"\n\
+             title = \"Hacker News\"\ntags = [\"tech\", \"news\", \"link-aggregators\"]\n"
+        ));
+        // It reads back as it was written, odd characters included.
+        let table: toml::Table = toml.parse().unwrap();
+        let feeds = table["feeds"].as_table().unwrap();
+        assert_eq!(feeds.len(), 6);
+        assert_eq!(
+            feeds["nixos-friends"]["title"].as_str(),
+            Some("NixOS & ${friends}")
+        );
+        assert_eq!(feeds["1password-blog"].as_table().unwrap().len(), 2);
+        assert!(feeds["lwn"].get("title").is_none(), "the id says it");
+        assert!(opml_to_toml("not xml").is_err());
     }
 
     #[test]
@@ -1167,6 +1275,16 @@ mod tests {
             .unwrap(),
         ];
         assert_eq!(feeds[1].format, "Atom");
+        let toml = discovered_to_toml(&feeds);
+        assert!(
+            toml.contains("\n# Atom\n[feeds.example-blog-2]\n"),
+            "{toml}"
+        );
+        let table: toml::Table = toml.parse().unwrap();
+        assert_eq!(
+            table["feeds"]["example-blog"]["title"].as_str(),
+            Some("Example \"Blog\"")
+        );
         assert_eq!(
             discovered_to_nix(&feeds),
             "# Found by `pressboxctl discover`. Add to services.pressbox.feeds:\n\

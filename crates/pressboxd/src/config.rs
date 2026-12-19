@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Server configuration. On NixOS this file is generated from
-//! `services.pressbox` by the module in `modules/nixos.nix`.
+//! `services.pressbox` by the module in `modules/nixos.nix`; elsewhere it is
+//! written by hand, from `contrib/pressbox.toml` (see `docs/manual.md`).
 
-use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf};
+use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -56,6 +57,10 @@ pub struct Config {
     /// database.
     #[serde(default)]
     pub backup_dir: Option<PathBuf>,
+    /// Have pressboxd back itself up. The NixOS module leaves this out and
+    /// runs `pressboxctl backup` from a systemd timer.
+    #[serde(default)]
+    pub backup: Option<BackupConfig>,
     /// Feeds every user gets.
     #[serde(default)]
     pub feeds: BTreeMap<String, FeedConfig>,
@@ -63,6 +68,37 @@ pub struct Config {
     /// [`DEFAULT_USER`].
     #[serde(default)]
     pub users: BTreeMap<String, UserConfig>,
+}
+
+/// Backups pressboxd takes itself (`[backup]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupConfig {
+    #[serde(default)]
+    pub schedule: BackupSchedule,
+    /// Backups to keep; older ones are deleted.
+    #[serde(default = "default_backup_keep")]
+    pub keep: u32,
+}
+
+/// How old the newest backup may get before another is taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupSchedule {
+    Hourly,
+    #[default]
+    Daily,
+    Weekly,
+}
+
+impl BackupSchedule {
+    pub const fn period(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Hourly => 3600,
+            Self::Daily => 86_400,
+            Self::Weekly => 7 * 86_400,
+        })
+    }
 }
 
 /// The implicit user when the configuration declares none.
@@ -115,6 +151,9 @@ fn default_refresh_interval() -> u64 {
 fn default_max_items() -> u32 {
     500
 }
+const fn default_backup_keep() -> u32 {
+    14
+}
 const fn default_pairing() -> bool {
     true
 }
@@ -141,6 +180,9 @@ impl Config {
         }
         if self.max_age_days == Some(0) {
             bail!("max_age_days must be at least 1");
+        }
+        if self.backup.is_some_and(|b| b.keep == 0) {
+            bail!("backup.keep must be at least 1");
         }
         validate_feeds("", &self.feeds)?;
         for (name, user) in &self.users {
@@ -310,6 +352,42 @@ mod tests {
         assert!(config.feeds.is_empty());
         assert!(config.pairing, "pairing is on unless turned off");
         assert_eq!(config.token_user, None);
+    }
+
+    #[test]
+    fn backups_are_taken_when_asked_for() {
+        assert_eq!(Config::parse("").unwrap().backup, None);
+        let backup = Config::parse("[backup]").unwrap().backup.unwrap();
+        assert_eq!((backup.schedule, backup.keep), (BackupSchedule::Daily, 14));
+        let backup = Config::parse("[backup]\nschedule = \"weekly\"\nkeep = 4")
+            .unwrap()
+            .backup
+            .unwrap();
+        assert_eq!(backup.schedule.period(), Duration::from_secs(604_800));
+        assert_eq!(backup.keep, 4);
+        assert!(BackupSchedule::Hourly.period() < BackupSchedule::Daily.period());
+        for bad in ["keep = 0", "schedule = \"sometimes\"", "every = 1"] {
+            assert!(Config::parse(&format!("[backup]\n{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    /// The file `docs/manual.md` has people copy, as it is and with every
+    /// commented-out setting turned on.
+    #[test]
+    fn the_example_config_is_valid() {
+        let example = include_str!("../../../contrib/pressbox.toml");
+        let config = Config::parse(example).unwrap();
+        assert_eq!(config.backup.unwrap().schedule, BackupSchedule::Daily);
+        assert!(!config.feeds.is_empty());
+
+        let all: String = example
+            .lines()
+            .map(|l| l.strip_prefix("#: ").unwrap_or(l).to_owned() + "\n")
+            .collect();
+        let config = Config::parse(&all).unwrap();
+        assert!(config.token_file.is_some() && config.control_socket.is_some());
+        assert_eq!(config.token_user.as_deref(), Some("anna"));
+        assert!(config.users["chris"].admin);
     }
 
     #[test]

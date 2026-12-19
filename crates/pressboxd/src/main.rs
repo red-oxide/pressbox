@@ -245,6 +245,7 @@ struct Server {
     control_path: PathBuf,
     feeds: usize,
     refresh_interval: u64,
+    backup: Option<config::BackupConfig>,
 }
 
 impl Server {
@@ -285,7 +286,7 @@ impl Server {
         info!("listening on {address} with {feeds} feeds; control socket {shown}");
         if state.token.is_none() && state.reader().counts()?.devices == 0 {
             info!(
-                "no devices paired yet: run `pressboxctl pair` on a client, then `pressboxctl approve`"
+                "no devices paired yet: run `pressbox pair` on a client, then `pressboxctl approve`"
             );
         }
         Ok(Self {
@@ -296,6 +297,7 @@ impl Server {
             control_path,
             feeds,
             refresh_interval: config.refresh_interval,
+            backup: config.backup,
         })
     }
 
@@ -309,6 +311,9 @@ impl Server {
         ));
         systemd::spawn_watchdog(state.clone());
         let scheduler = tokio::spawn(schedule(state.clone(), self.refresh_interval));
+        let backups = self
+            .backup
+            .map(|config| tokio::spawn(admin::scheduled_backups(state.clone(), config)));
         let control = axum::serve(self.control, admin::router(state.clone()));
         let control = tokio::spawn(control.into_future());
 
@@ -317,6 +322,9 @@ impl Server {
             .with_graceful_shutdown(shutdown)
             .await;
         scheduler.abort();
+        if let Some(backups) = backups {
+            backups.abort();
+        }
         control.abort();
         let _ = std::fs::remove_file(&self.control_path);
         Ok(served?)
@@ -509,6 +517,40 @@ mod tests {
                     "no longer listening"
                 );
             });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backs_up_while_serving_when_asked_to() {
+        let _env = systemd::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (config, dir) = server_config("backup", "[backup]");
+        let backups = config.backup_dir();
+        let finished = move || {
+            std::fs::read_dir(&backups).is_ok_and(|mut files| {
+                files.any(|f| {
+                    let name = f.unwrap().file_name();
+                    name.to_string_lossy().starts_with("pressbox-")
+                })
+            })
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let server = Server::start(&config, None).await.unwrap();
+            let backed_up = async move {
+                while !finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), server.run(backed_up))
+                .await
+                .expect("a backup is taken")
+                .unwrap();
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 

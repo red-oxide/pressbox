@@ -1,7 +1,7 @@
 +++
 title = "Clients (Home Manager)"
 description = "The terminal and desktop clients' options, wrappers and keys."
-weight = 3
+weight = 4
 template = "reference.html"
 
 [extra]
