@@ -907,7 +907,8 @@ async fn read_all(
 }
 
 /// Marks read every item a list shows, however many pages it has, or with
-/// `from` only that item and the older ones after it.
+/// `from` only that item and the older ones after it. Items marked unread after
+/// `at` stay unread.
 #[utoipa::path(
     post, path = "/items/read-all", operation_id = "markItemsRead", tag = tag::ITEMS,
     request_body = MarkRead,
@@ -923,7 +924,7 @@ async fn mark_read(
 ) -> ApiResult<Json<Updated>> {
     check_search(&req.query)?;
     let updated = state
-        .write(move |db| db.mark_read(user.id, &req.query, req.from, now()))
+        .write(move |db| db.mark_read(user.id, &req.query, req.from, changed_at(req.at)))
         .await?;
     Ok(Json(Updated { updated }))
 }

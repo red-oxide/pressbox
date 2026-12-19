@@ -315,6 +315,10 @@ pub struct MarkRead {
     /// set. Nothing is marked if the user can't see this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<i64>,
+    /// When the user did this (Unix seconds); now if unset. Items marked
+    /// unread later stay unread. For a client that was offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
 }
 
 /// Query parameters for `GET /api/v1/items`.

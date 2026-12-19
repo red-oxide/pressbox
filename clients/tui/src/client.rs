@@ -513,6 +513,7 @@ mod tests {
                 ..ItemQuery::default()
             },
             from: Some(9),
+            at: None,
         };
         assert_eq!(client.mark_read(&request).unwrap(), 2);
         let old = client.mark_read(&request).unwrap_err();

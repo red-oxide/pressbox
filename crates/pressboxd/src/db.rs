@@ -1450,7 +1450,7 @@ impl Db {
         user: i64,
         query: &ItemQuery,
         from: Option<i64>,
-        now: i64,
+        at: i64,
     ) -> Result<u32> {
         let Filters {
             mut clauses,
@@ -1469,8 +1469,10 @@ impl Db {
         }
         // Touches only the unread items, so the rows changed are the count.
         clauses.push("COALESCE(st.read, 0) = 0");
+        // Marked unread since then: that stands.
+        clauses.push("COALESCE(st.read_at, 0) <= ?2");
         // `?2`: the clauses' own `?`s are numbered from there on.
-        args.insert(1, Box::new(now));
+        args.insert(1, Box::new(at));
         let marked = self.conn.execute(
             &format!(
                 "INSERT INTO item_state (user_id, item_id, read, read_at)
@@ -3335,6 +3337,8 @@ mod tests {
         db.set_read(chris, a2, false, 150).unwrap();
         assert!(db.item(chris, a2).unwrap().unwrap().read);
         db.set_read(chris, a2, false, 201).unwrap();
+        assert_eq!(db.mark_read(chris, &q(), None, 190).unwrap(), 0);
+        assert!(!db.item(chris, a2).unwrap().unwrap().read, "unread since");
         db.mark_feed_read(chris, "a", 300).unwrap();
         db.set_read(chris, a2, false, 250).unwrap();
         assert!(db.item(chris, a2).unwrap().unwrap().read);
