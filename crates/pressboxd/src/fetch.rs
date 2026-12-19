@@ -23,7 +23,7 @@ use reqwest::{
     StatusCode,
     header::{
         CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH,
-        LAST_MODIFIED, LOCATION, RETRY_AFTER,
+        LAST_MODIFIED, LINK, LOCATION, RETRY_AFTER,
     },
 };
 use tracing::{info, warn};
@@ -32,6 +32,7 @@ use crate::{
     AppState,
     db::{FetchResult, FetchTarget},
     discover::discover,
+    media,
     parse::{ParsedFeed, RawItem, parse_raw},
     sanitize,
 };
@@ -46,6 +47,8 @@ pub const ARTICLE_TASKS: usize = 4;
 const ARTICLES_PER_ROUND: u32 = 10;
 /// Less text than this is not taken to be an article.
 const MIN_ARTICLE_CHARS: usize = 200;
+/// The shortest wait between fetches of a feed whose hub tells of changes.
+const PUSHED_INTERVAL: u64 = 4 * 60 * 60;
 /// The longest pressbox waits between fetches of a feed, whatever the reason.
 pub const MAX_DELAY: u64 = 24 * 60 * 60;
 
@@ -296,7 +299,8 @@ impl Links {
         }
     }
 
-    async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+    /// The URL parsed, unless it names an address it may not reach.
+    fn allowed(&self, url: &str) -> Result<reqwest::Url, String> {
         let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
         if let Some(why) = self
             .public_only
@@ -305,7 +309,25 @@ impl Links {
         {
             return Err(format!("{url} is {why}"));
         }
-        let resp = self.http.get(parsed).send().await.map_err(|e| {
+        Ok(parsed)
+    }
+
+    async fn get(&self, url: &str) -> Result<reqwest::Response, String> {
+        self.send(self.http.get(self.allowed(url)?)).await
+    }
+
+    /// Posts a form, for a feed's hub.
+    pub async fn post_form(&self, url: &str, form: String) -> Result<(), String> {
+        let request = self
+            .http
+            .post(self.allowed(url)?)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form);
+        self.send(request).await.map(drop)
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+        let resp = request.send().await.map_err(|e| {
             // reqwest's own message stops at "error sending request"; the
             // reason (a refused address, say) is further down.
             let mut message = e.to_string();
@@ -481,8 +503,14 @@ async fn refresh_one(state: Arc<AppState>, target: FetchTarget) -> Refreshed {
             )
         }
     };
-    (result.next_fetch, result.fail_count) =
-        schedule(now, target.interval, target.fail_count, outcome);
+    // A feed whose hub says when it changes is looked at now and then, in case
+    // the hub doesn't.
+    let interval = if target.pushed {
+        target.interval.max(PUSHED_INTERVAL)
+    } else {
+        target.interval
+    };
+    (result.next_fetch, result.fail_count) = schedule(now, interval, target.fail_count, outcome);
     let failed = result.error.is_some();
     // Too old to keep: skipped here too, or they would come back as unread
     // on every fetch after being pruned.
@@ -609,6 +637,7 @@ fn store(
         db.prune(url, state.max_items_per_feed, cutoff)?;
     }
     db.record_fetch(url, now, result)?;
+    db.record_call_answered(url, now, new > 0)?;
     state.announce(&db);
     Ok(new)
 }
@@ -760,6 +789,8 @@ impl From<ParsedFeed> for FetchResult {
             site_url: feed.site_url,
             image: feed.image,
             medium: feed.medium,
+            hub: feed.hub,
+            topic: feed.topic,
             ..Self::default()
         }
     }
@@ -848,6 +879,25 @@ async fn get_feed(
     Err("too many redirects".into())
 }
 
+/// The URL a `Link` header gives for `rel`, as in
+/// `<https://hub.example/>; rel="hub"`.
+fn link_header(headers: &HeaderMap, rel: &str) -> Option<String> {
+    headers
+        .get_all(LINK)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(",").map(str::trim))
+        .find_map(|link| {
+            let (url, parameters) = link.strip_prefix('<')?.split_once('>')?;
+            let named = parameters.split(';').any(|p| {
+                p.trim()
+                    .strip_prefix("rel=")
+                    .is_some_and(|r| r.trim_matches('"').split(' ').any(|r| r == rel))
+            });
+            named.then(|| media::http_url(url, "")).flatten()
+        })
+}
+
 async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<Polled, PollError> {
     let (resp, moved_to) = get_feed(http, target).await?;
     let status = resp.status();
@@ -884,16 +934,21 @@ async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<
             .map(str::to_owned)
     };
     let (etag, last_modified) = (header(ETAG), header(LAST_MODIFIED));
+    let (hub, topic) = (link_header(headers, "hub"), link_header(headers, "self"));
     let body = read_limited(resp, MAX_BODY, "feed").await?;
     // Parsing a large feed takes a while; keep it off the runtime threads.
     let uri = target.url.clone();
     let (feed, items) = tokio::task::spawn_blocking(move || parse_raw(&body, Some(&uri)))
         .await?
         .map_err(|e| format!("{e:#}"))?;
+    // Headers come before what the feed itself says.
+    let (hub, topic) = (hub.or(feed.hub.clone()), topic.or(feed.topic.clone()));
     let result = FetchResult {
         etag,
         last_modified,
         moved_to,
+        hub,
+        topic,
         ..feed.into()
     };
     Ok(Polled::Fresh {
@@ -1378,6 +1433,23 @@ mod tests {
             .record_fetch(&url, 1, &FetchResult::default())
             .unwrap();
         assert!(state.reader().moved_and_gone().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn reads_link_headers() {
+        let mut headers = HeaderMap::new();
+        for value in [
+            r#"<https://example.com/style.css>; rel=preload; as=style"#,
+            r#"<https://hub.example/>; rel="hub", <https://example.com/feed>; rel="self""#,
+            r#"<ftp://hub.example/>; rel="other""#,
+        ] {
+            headers.append(LINK, value.parse().unwrap());
+        }
+        let link = |rel| link_header(&headers, rel);
+        assert_eq!(link("hub").as_deref(), Some("https://hub.example/"));
+        assert_eq!(link("self").as_deref(), Some("https://example.com/feed"));
+        assert_eq!(link("other"), None);
+        assert_eq!(link("next"), None);
     }
 
     #[test]

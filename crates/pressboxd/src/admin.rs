@@ -118,8 +118,8 @@ pub fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
 }
 
 async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
-    let (counts, (moved_feeds, gone_feeds)) = state
-        .read(|db| Ok((db.counts()?, db.moved_and_gone()?)))
+    let (counts, pushed_feeds, (moved_feeds, gone_feeds)) = state
+        .read(|db| Ok((db.counts()?, db.pushed_feeds(now())?, db.moved_and_gone()?)))
         .await?;
     Ok(Json(Status {
         feeds: counts.feeds,
@@ -129,6 +129,7 @@ async fn status(State(state): State<Arc<AppState>>) -> ApiResult<Json<Status>> {
         users: counts.users,
         devices: counts.devices,
         pending_pairings: u32::try_from(state.pairings.count(now())).unwrap_or(u32::MAX),
+        pushed_feeds,
         moved_feeds,
         gone_feeds,
     }))

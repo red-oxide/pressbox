@@ -606,6 +606,9 @@ pub struct Status {
     pub users: u32,
     pub devices: u32,
     pub pending_pairings: u32,
+    /// Feeds whose hub says when they change (WebSub).
+    #[serde(default)]
+    pub pushed_feeds: u32,
     /// Feeds whose server says they moved for good.
     #[serde(default)]
     pub moved_feeds: Vec<MovedFeed>,

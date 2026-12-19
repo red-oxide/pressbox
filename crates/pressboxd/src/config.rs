@@ -47,6 +47,11 @@ pub struct Config {
     /// server: client addresses then come from its `X-Forwarded-For`.
     #[serde(default)]
     pub behind_proxy: bool,
+    /// Where this server can be reached from the internet, e.g.
+    /// `https://rss.example.org`, if it can. Feeds' hubs are then asked to say
+    /// when a feed changes (WebSub), by calling `/websub/` there.
+    #[serde(default)]
+    pub public_url: Option<String>,
     /// Let the URLs feeds supply (article pages for `full_text`, chapters,
     /// transcripts) be fetched from this machine and private networks too.
     /// Off, only public addresses are; the feeds themselves are fetched
@@ -189,6 +194,17 @@ impl Config {
         if self.backup.is_some_and(|b| b.keep == 0) {
             bail!("backup.keep must be at least 1");
         }
+        if let Some(url) = &self.public_url {
+            let usable = url::Url::parse(url).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.has_host()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            });
+            if !usable {
+                bail!("public_url {url:?} must be like \"https://rss.example.org\"");
+            }
+        }
         validate_feeds("", &self.feeds)?;
         for (name, user) in &self.users {
             if crate::pairing::device_name(name).as_deref() != Some(name.as_str()) {
@@ -266,6 +282,12 @@ impl Config {
                 .map(|d| PathBuf::from(d).join("control.sock"))
                 .unwrap_or_else(|| self.database_dir().join("pressbox.sock"))
         })
+    }
+
+    /// `public_url` without a trailing slash.
+    pub fn public_url(&self) -> Option<String> {
+        let url = self.public_url.as_deref()?;
+        Some(url.trim_end_matches('/').to_owned())
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -364,6 +386,21 @@ mod tests {
         assert!(config.feeds.is_empty());
         assert!(config.pairing, "pairing is on unless turned off");
         assert_eq!(config.token_user, None);
+    }
+
+    #[test]
+    fn public_url_is_a_plain_address() {
+        let url = |url: &str| Config::parse(&format!("public_url = {url:?}"));
+        let config = url("https://rss.example.org/").unwrap();
+        assert_eq!(config.public_url().unwrap(), "https://rss.example.org");
+        assert_eq!(Config::parse("").unwrap().public_url(), None);
+        for bad in [
+            "rss.example.org",
+            "ftp://a.example/",
+            "https://a.example/?b",
+        ] {
+            assert!(url(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

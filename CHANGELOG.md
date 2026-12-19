@@ -68,6 +68,10 @@ own releases.
   systemd timer. A backup cut short no longer leaves a broken file that looks
   like a good one.
 
+- Feeds with a WebSub hub arrive within seconds, and are fetched less often, if
+  the internet can reach the server: set `publicUrl` (`public_url`). Hubs call
+  `/websub/`, which needs no token.
+
 - `GET /api/v1/images/{id}` has feed and episode artwork scaled down to 200 or 600
   pixels, fetched once and kept in the cache directory, so clients don't download
   full-size artwork from every podcast's host. A feed's and an episode's

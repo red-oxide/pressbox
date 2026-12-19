@@ -143,6 +143,13 @@ fn run(args: Args, out: &mut impl Write) -> Result<()> {
                 "feeds:            {} ({} failing)",
                 s.feeds, s.failing_feeds
             )?;
+            if s.pushed_feeds > 0 {
+                writeln!(
+                    out,
+                    "pushed feeds:     {} (their hubs say when they change)",
+                    s.pushed_feeds
+                )?;
+            }
             if s.archived_feeds > 0 {
                 writeln!(
                     out,
@@ -828,7 +835,7 @@ mod tests {
             vec![
                 (
                     200,
-                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1,"moved_feeds":[{"url":"http://a.example/rss","moved_to":"https://a.example/feed"}],"gone_feeds":["https://b.example/"]}"#,
+                    r#"{"feeds":12,"archived_feeds":1,"failing_feeds":2,"items":3400,"users":2,"devices":3,"pending_pairings":1,"pushed_feeds":4,"moved_feeds":[{"url":"http://a.example/rss","moved_to":"https://a.example/feed"}],"gone_feeds":["https://b.example/"]}"#,
                 ),
                 (
                     200,
@@ -844,6 +851,7 @@ mod tests {
         assert_eq!(
             status,
             "feeds:            12 (2 failing)\n\
+             pushed feeds:     4 (their hubs say when they change)\n\
              archived feeds:   1 (removed, kept for starred items)\n\
              items:            3400\n\
              users:            2\n\

@@ -97,7 +97,8 @@ let
     }) cfg.users;
   }
   // lib.optionalAttrs (cfg.maxAgeDays != null) { max_age_days = cfg.maxAgeDays; }
-  // lib.optionalAttrs (cfg.tokenUser != null) { token_user = cfg.tokenUser; };
+  // lib.optionalAttrs (cfg.tokenUser != null) { token_user = cfg.tokenUser; }
+  // lib.optionalAttrs (cfg.publicUrl != null) { public_url = cfg.publicUrl; };
 
   rawConfig = (pkgs.formats.toml { }).generate "pressbox-unchecked.toml" settings;
 
@@ -149,6 +150,19 @@ in
         makes pressboxd use the address the proxy appends to
         `X-Forwarded-For` instead. Leave it off when clients connect
         directly, or anyone could pick their own address.
+      '';
+    };
+
+    publicUrl = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "https://rss.example.org";
+      description = ''
+        Where this server can be reached from the internet, if it can. Feeds
+        that have a hub (WebSub) are then pushed: pressboxd asks the hub to
+        call `''${publicUrl}/websub/...` when the feed changes, so new items
+        arrive within seconds, and the feed is fetched less often. Hubs need to
+        reach nothing but `/websub/`.
       '';
     };
 

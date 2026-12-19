@@ -27,6 +27,7 @@ mod pairing;
 mod parse;
 mod sanitize;
 mod systemd;
+mod websub;
 
 use config::Config;
 use db::Db;
@@ -78,6 +79,8 @@ pub struct AppState {
     /// Limits article fetching across feeds, apart from feed polling.
     article_slots: Semaphore,
     backup_dir: PathBuf,
+    /// Where hubs can call, without a trailing slash; see [`websub`].
+    public_url: Option<String>,
     /// Trust `X-Forwarded-For` from a reverse proxy for client addresses.
     behind_proxy: bool,
     /// Where artwork is kept; see [`images`].
@@ -114,6 +117,7 @@ impl AppState {
             articles_running: Mutex::default(),
             article_slots: Semaphore::const_new(fetch::ARTICLE_TASKS),
             backup_dir: PathBuf::from("backups"),
+            public_url: None,
             behind_proxy: false,
             cache_dir: PathBuf::from("cache"),
             artwork_slots: Semaphore::const_new(2),
@@ -318,6 +322,7 @@ impl Server {
         state.backup_dir = config.backup_dir();
         state.cache_dir = config.cache_dir();
         state.behind_proxy = config.behind_proxy;
+        state.public_url = config.public_url();
         state.token_user.clone_from(&config.token_user);
         state.pairing = config.pairing;
         if config.fetch_private_addresses {
@@ -421,6 +426,7 @@ async fn schedule(state: Arc<AppState>, default_interval: u64) {
             unrecorded = stats.unrecorded > 0;
             last = Some((stats, jiff::ZonedDateTime::now()));
         }
+        websub::subscribe(state.clone()).await;
         if let Ok(counts) = state.read(|db| db.counts()).await {
             systemd::status(&status_line(&counts, last.as_ref()));
         }

@@ -106,6 +106,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .nest("/api/v1", public_routes().merge(authenticated))
         .split_for_parts();
     router
+        .merge(crate::websub::router())
         // Item HTML and long lists compress several times over; clients
         // that don't ask for it get plain responses.
         .layer(CompressionLayer::new())

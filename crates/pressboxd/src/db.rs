@@ -322,6 +322,24 @@ const MIGRATIONS: &[&str] = &[
         url TEXT NOT NULL
     ) WITHOUT ROWID;
     ",
+    // 16: WebSub. The hub a feed names, what the feed is called there, and the
+    // secret part of the address the hub calls. `base` is the `public_url` it
+    // was told, `asked` when, `expires` when its promise to call runs out (0:
+    // none yet), and `renew` when to ask (again). `sources.pinged` is when a
+    // hub last said the feed changed, until that has been looked into.
+    r"
+    CREATE TABLE hubs (
+        source   TEXT PRIMARY KEY REFERENCES sources(url) ON DELETE CASCADE,
+        hub      TEXT NOT NULL,
+        topic    TEXT NOT NULL,
+        callback TEXT NOT NULL UNIQUE,
+        base     TEXT,
+        asked    INTEGER NOT NULL DEFAULT 0,
+        expires  INTEGER NOT NULL DEFAULT 0,
+        renew    INTEGER NOT NULL DEFAULT 0
+    );
+    ALTER TABLE sources ADD COLUMN pinged INTEGER NOT NULL DEFAULT 0;
+    ",
 ];
 
 /// A requested refresh leaves alone feeds fetched within this many seconds
@@ -333,6 +351,11 @@ pub const FAILING_REFRESH_GAP: i64 = 600;
 /// How long a deleted item is reported as removed, in seconds. A client
 /// that last synced longer ago starts over.
 const REMOVED_KEPT: i64 = 30 * 86_400;
+
+/// The shortest time between fetches of a feed whose hub keeps calling.
+const CALLED_GAP: i64 = 10;
+/// How long after a hub's call to look again, when nothing new was there.
+const LOOK_AGAIN: i64 = 120;
 
 /// The most feed requests a user can have waiting.
 const MAX_FEED_REQUESTS: u32 = 20;
@@ -353,6 +376,18 @@ pub struct FetchTarget {
     pub fail_count: u32,
     /// Whether any follower wants full articles fetched.
     pub full_text: bool,
+    /// Whether the feed's hub says when it changes.
+    pub pushed: bool,
+}
+
+/// A hub to ask for a subscription.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubTarget {
+    /// The feed URL.
+    pub source: String,
+    pub hub: String,
+    pub topic: String,
+    pub callback: String,
 }
 
 /// The outcome of polling a feed.
@@ -366,6 +401,9 @@ pub struct FetchResult {
     pub image: Option<String>,
     pub medium: Option<String>,
     pub error: Option<String>,
+    /// The feed's WebSub hub, and what the feed calls itself there.
+    pub hub: Option<String>,
+    pub topic: Option<String>,
     /// The server answered 304: the feed is as last read, so its artwork and
     /// medium stay as stored rather than being cleared.
     pub not_modified: bool,
@@ -914,7 +952,8 @@ impl Db {
                      WHERE source = src.url AND archived = 0),
                     src.fail_count,
                     (SELECT MAX(full_text) FROM subscriptions
-                     WHERE source = src.url AND archived = 0)
+                     WHERE source = src.url AND archived = 0),
+                    EXISTS (SELECT 1 FROM hubs WHERE source = src.url AND expires > ?1)
              FROM sources src
              WHERE src.next_fetch <= ?1
                AND EXISTS (SELECT 1 FROM subscriptions WHERE source = src.url AND archived = 0)
@@ -928,6 +967,7 @@ impl Db {
                 interval: r.get::<_, i64>(3)?.try_into().unwrap_or(1800),
                 fail_count: r.get(4)?,
                 full_text: r.get(5)?,
+                pushed: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1004,8 +1044,137 @@ impl Db {
             if let Some(image) = &result.image {
                 add_image(&self.conn, image)?;
             }
+            if !result.not_modified {
+                self.set_hub(url, result)?;
+            }
         }
         Ok(())
+    }
+
+    /// Stores the hub a feed names now, if any. A subscription there already is
+    /// goes on if it is still for the same.
+    fn set_hub(&self, url: &str, result: &FetchResult) -> Result<()> {
+        let Some(hub) = &result.hub else {
+            self.conn
+                .prepare_cached("DELETE FROM hubs WHERE source = ?1")?
+                .execute([url])?;
+            return Ok(());
+        };
+        let topic = result.topic.as_deref().unwrap_or(url);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO hubs (source, hub, topic, callback) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (source) DO UPDATE SET
+                    hub = excluded.hub, topic = excluded.topic, callback = excluded.callback,
+                    asked = 0, expires = 0, renew = 0
+                 WHERE hub != excluded.hub OR topic != excluded.topic",
+            )?
+            .execute(params![url, hub, topic, crate::pairing::new_token()])?;
+        Ok(())
+    }
+
+    /// The hubs to ask to call at `base`: ones not asked yet, or not for this
+    /// `base`, and those whose time is nearly up. Each then counts as asked, and
+    /// is left alone for `patience` seconds unless it answers.
+    pub fn hubs_to_ask(&self, base: &str, now: i64, patience: i64) -> Result<Vec<HubTarget>> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE hubs SET expires = CASE WHEN base IS ?1 THEN expires ELSE 0 END,
+                base = ?1, asked = ?2, renew = ?2 + ?3
+             WHERE (renew <= ?2 OR base IS NOT ?1)
+               AND source IN (SELECT source FROM subscriptions WHERE archived = 0)
+             RETURNING source, hub, topic, callback",
+        )?;
+        let rows = stmt.query_map(params![base, now, patience], |r| {
+            Ok(HubTarget {
+                source: r.get(0)?,
+                hub: r.get(1)?,
+                topic: r.get(2)?,
+                callback: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// A hub will call for `lease` seconds. Returns the feed, or `None` if it
+    /// wasn't asked (lately) about this topic.
+    pub fn hub_agreed(
+        &self,
+        callback: &str,
+        topic: &str,
+        lease: i64,
+        now: i64,
+    ) -> Result<Option<String>> {
+        // Renewed a day early, or with a quarter of a short lease left.
+        let early = (lease / 4).min(86_400);
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE hubs SET expires = ?3 + ?4, renew = ?3 + ?4 - ?5
+                 WHERE callback = ?1 AND topic = ?2 AND asked > ?3 - 86400
+                 RETURNING source",
+                params![callback, topic, now, lease, early],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A hub won't call, so it isn't asked again before `again`. Returns the
+    /// feed, if there is such a subscription.
+    pub fn hub_denied(&self, callback: &str, topic: &str, again: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE hubs SET expires = 0, renew = ?3 WHERE callback = ?1 AND topic = ?2
+                 RETURNING source",
+                params![callback, topic, again],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// A hub says a feed changed: makes it due, though not within a few seconds
+    /// of the last fetch. Returns the feed, if there is such a subscription.
+    pub fn hub_called(&self, callback: &str, now: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "UPDATE sources SET pinged = ?2,
+                    next_fetch = MIN(next_fetch, MAX(?2, COALESCE(last_fetched, 0) + ?3))
+                 WHERE url = (SELECT source FROM hubs WHERE callback = ?1 AND asked > 0)
+                 RETURNING url",
+                params![callback, now, CALLED_GAP],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// After a fetch that began at `began`: whether the hub's last call has been
+    /// looked into. If it called since, the feed is due again. If nothing new
+    /// was there, the hub was quicker than the feed's own server (a cache in
+    /// front of it, usually), so it is looked at once more shortly.
+    pub fn record_call_answered(&self, url: &str, began: i64, new_items: bool) -> Result<()> {
+        self.conn
+            .prepare_cached(
+                "UPDATE sources SET
+                    next_fetch = CASE
+                        WHEN pinged > ?2 THEN MIN(next_fetch, ?2 + ?4)
+                        WHEN ?3 THEN next_fetch
+                        ELSE MIN(next_fetch, ?2 + ?5) END,
+                    pinged = CASE WHEN pinged > ?2 THEN pinged ELSE 0 END
+                 WHERE url = ?1 AND pinged > 0 AND fail_count = 0",
+            )?
+            .execute(params![url, began, new_items, CALLED_GAP, LOOK_AGAIN])?;
+        Ok(())
+    }
+
+    /// How many feeds have a hub that says when they change.
+    pub fn pushed_feeds(&self, now: i64) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM hubs WHERE expires > ?1
+               AND source IN (SELECT source FROM subscriptions WHERE archived = 0)",
+            [now],
+            |r| r.get(0),
+        )?)
     }
 
     /// Inserts new items and refreshes the text of changed ones, keeping the
@@ -3024,6 +3193,74 @@ mod tests {
         let changes = sync(&db, chris, &mut c);
         assert!(changes.items.is_empty() && changes.removed.is_empty());
         assert_eq!(ids(&sync(&db, anna, &mut a)), [a1]);
+    }
+
+    #[test]
+    fn keeps_up_with_hubs() {
+        const A: &str = "https://a.example/";
+        let mut db = Db::open_in_memory().unwrap();
+        db.sync(&config(&format!("[feeds.a]\nurl = {A:?}")))
+            .unwrap();
+        let fetched = |db: &Db, at: i64, hub: Option<&str>, new: bool| {
+            let result = FetchResult {
+                hub: hub.map(str::to_owned),
+                next_fetch: at + 1800,
+                ..FetchResult::default()
+            };
+            db.record_fetch(A, at, &result).unwrap();
+            db.record_call_answered(A, at, new).unwrap();
+        };
+        let ask = |db: &Db, base: &str, at: i64| db.hubs_to_ask(base, at, 100).unwrap();
+        let hub = Some("https://hub.example/");
+        fetched(&db, 1000, hub, true);
+        let first = ask(&db, "https://me.example", 1000).remove(0);
+        assert_eq!(first.topic, A, "itself, if it doesn't say");
+        assert!(ask(&db, "https://me.example", 1099).is_empty());
+        let again = ask(&db, "https://me.example", 1100).remove(0);
+        assert_eq!(again, first, "no answer: asked again, the same way");
+
+        let agreed = |db: &Db, at| db.hub_agreed(&first.callback, A, 4000, at).unwrap();
+        assert_eq!(agreed(&db, 1100).as_deref(), Some(A));
+        assert!(
+            db.due_targets(9999, 1800)
+                .unwrap()
+                .iter()
+                .all(|t| !t.pushed)
+        );
+        assert!(db.due_targets(5000, 1800).unwrap()[0].pushed);
+        // Renewed with a quarter left, and unchanged by the feed naming it again.
+        fetched(&db, 2000, hub, true);
+        assert!(ask(&db, "https://me.example", 4099).is_empty());
+        assert_eq!(ask(&db, "https://me.example", 4100).len(), 1);
+        assert_eq!(db.pushed_feeds(4100).unwrap(), 1, "still good meanwhile");
+        assert_eq!(agreed(&db, 4100 + 90_000), None, "nobody asked lately");
+
+        // Called just after a fetch: not at once. Nothing new: soon again, but
+        // only once.
+        let due = |db: &Db| db.next_due().unwrap().unwrap();
+        fetched(&db, 5000, hub, true);
+        db.hub_called(&first.callback, 5001).unwrap();
+        assert_eq!(due(&db), 5000 + CALLED_GAP);
+        fetched(&db, 5010, hub, false);
+        assert_eq!(due(&db), 5010 + LOOK_AGAIN);
+        fetched(&db, 5130, hub, false);
+        assert_eq!(due(&db), 5130 + 1800);
+        // Called during a fetch, which may have missed it.
+        db.hub_called(&first.callback, 6001).unwrap();
+        fetched(&db, 6000, hub, true);
+        assert_eq!(due(&db), 6000 + CALLED_GAP);
+        fetched(&db, 6010, hub, true);
+        assert_eq!(due(&db), 6010 + 1800);
+
+        // A new address for this server, then another hub, then none.
+        assert_eq!(ask(&db, "https://moved.example", 6011).len(), 1);
+        assert_eq!(db.pushed_feeds(6011).unwrap(), 0);
+        fetched(&db, 7000, Some("https://other.example/"), true);
+        let other = ask(&db, "https://moved.example", 7000).remove(0);
+        assert_ne!(other.callback, first.callback);
+        assert_eq!(db.hub_called(&first.callback, 7001).unwrap(), None);
+        fetched(&db, 8000, None, true);
+        assert!(ask(&db, "https://third.example", 8000).is_empty());
     }
 
     #[test]

@@ -108,6 +108,7 @@ clients until they unstar them. Adding it back resumes it.
 | `maxItemsPerFeed` | `500` | Starred items are never pruned |
 | `maxAgeDays` | `null` | Remove items older than this (starred ones stay) |
 | `behindProxy` | `false` | Behind a reverse proxy or `tailscale serve`; see [Pairing](./pairing.md) |
+| `publicUrl` | `null` | Where the internet can reach this server, for [feeds that push](#feeds-that-push) |
 | `fetchPrivateAddresses` | `false` | Also fetch what feeds link to from private addresses |
 | `backup.enable` | `true` | Daily copy to `/var/lib/private/pressbox/backups` |
 | `backup.schedule` | `daily` | systemd OnCalendar |
@@ -139,6 +140,37 @@ address so you can change the feed's `url`. A changed `url` is a new feed to
 pressbox: starred items are kept, but the rest are fetched again and start
 unread. A feed that is gone for good (410) is listed too, and is only tried once
 a day.
+
+#### Feeds that push
+
+Many blogs and podcasts have a hub that says when they change
+([WebSub](https://www.w3.org/TR/websub/)). If the internet can reach your server,
+say where, and new items arrive within seconds:
+
+```nix
+{
+  services.pressbox.publicUrl = "https://rss.example.org";
+}
+```
+
+pressboxd then asks each feed's hub to call it, and fetches the feed when it
+does. It doesn't use what the hub sends, so a hub can't make up items. Such feeds
+are still fetched every four hours (or less often, if their interval is longer),
+in case a hub goes quiet. `pressboxctl status` says how many feeds push.
+
+Hubs only call paths under `/websub/`, so nothing else has to be public. With
+Caddy, for a server that is otherwise private:
+
+```
+rss.example.org {
+	handle /websub/* {
+		reverse_proxy 127.0.0.1:8470
+	}
+	respond 404
+}
+```
+
+Without `publicUrl`, feeds are fetched on their schedule and no hub is asked.
 
 Feed HTML is cleaned when it is stored: scripts, styles, iframes, forms and
 event handlers are dropped, links get `rel="noopener noreferrer"`, relative URLs

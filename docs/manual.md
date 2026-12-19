@@ -47,6 +47,7 @@ url = "https://example.com/recipes.xml"
 | `max_items_per_feed` | `500` | `maxItemsPerFeed` |
 | `max_age_days` | unset: no limit | `maxAgeDays` |
 | `behind_proxy` | `false` | `behindProxy` |
+| `public_url` | unset: feeds are only polled | `publicUrl` |
 | `fetch_private_addresses` | `false` | `fetchPrivateAddresses` |
 | `pairing` | `true` | `pairing` |
 | `token_file` | unset: no fixed token | `tokenFile` |
