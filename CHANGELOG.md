@@ -127,7 +127,8 @@ own releases.
   carry a private IPv4 address, Teredo, site-local or local-use NAT64 ones.
 
 - A chapters or transcript file that can't be fetched or read isn't fetched
-  again for 15 minutes, however often it is asked for.
+  again for 15 minutes, however often it is asked for, and requests for the same
+  file that arrive together share one fetch.
 
 - Searches are limited to 16 words and 500 characters.
 

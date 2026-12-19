@@ -516,6 +516,34 @@ async fn transcript(
     .await
 }
 
+/// The chapters and transcript URLs that failed a moment ago, and when.
+fn media_failures(
+    state: &AppState,
+) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, i64>> {
+    let mut failures = state
+        .media_failures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = now();
+    failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
+    failures
+}
+
+/// What an earlier request for the file at `url` came to: its JSON if it is
+/// fresh, or an error if it just failed. A failed file fails again for a while
+/// without being fetched, so asking over and over can't have pressboxd hammer
+/// a server a feed points at.
+async fn kept_media_file(state: &Arc<AppState>, url: &str) -> ApiResult<Option<String>> {
+    let key = url.to_owned();
+    let kept = state
+        .read(move |db| db.media_file(&key, now() - MEDIA_FILE_FRESH))
+        .await?;
+    if kept.is_none() && media_failures(state).contains_key(url) {
+        return Err(ApiError::BadGateway("could not fetch the file"));
+    }
+    Ok(kept)
+}
+
 /// A chapters or transcript file as the API's JSON: kept from an earlier
 /// request if fresh, otherwise fetched, read with `parse` and kept.
 async fn media_file<T: serde::Serialize>(
@@ -530,30 +558,18 @@ async fn media_file<T: serde::Serialize>(
         )
             .into_response()
     };
-    let key = url.clone();
-    let kept = state
-        .read(move |db| db.media_file(&key, now() - MEDIA_FILE_FRESH))
-        .await?;
-    if let Some(json) = kept {
+    if let Some(json) = kept_media_file(state, &url).await? {
         return Ok(json_response(json));
     }
-    // A file that just failed fails again for a while without being
-    // fetched, so asking over and over can't have pressboxd hammer a
-    // server a feed points at.
-    let failures = || {
-        let mut failures = state
-            .media_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = now();
-        failures.retain(|_, at| now - *at < MEDIA_FILE_RETRY);
-        failures
-    };
-    if failures().contains_key(&url) {
-        return Err(ApiError::BadGateway("could not fetch the file"));
+    // One request fetches the file; others for it wait, then use what that
+    // came to. If the one fetching goes away, the next in line takes over.
+    let fetch = state.media_fetch(&url);
+    let _fetching = fetch.lock().await;
+    if let Some(json) = kept_media_file(state, &url).await? {
+        return Ok(json_response(json));
     }
     let failed = |error| {
-        failures().insert(url.clone(), now());
+        media_failures(state).insert(url.clone(), now());
         ApiError::BadGateway(error)
     };
     let body = match fetch::download(&state.links, &url, MAX_MEDIA_FILE).await {
@@ -1601,6 +1617,8 @@ mod tests {
             let hits = hits.clone();
             get(move || async move {
                 hits.fetch_add(1, Ordering::SeqCst);
+                // Long enough for requests made together to overlap.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 body
             })
         };
@@ -1863,6 +1881,39 @@ mod tests {
             );
         }
         assert_eq!(s.media_failures.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_made_together_share_one_fetch() {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = file_server().await;
+        let s = podcast_state(addr);
+        s.db()
+            .break_with("UPDATE items SET media = replace(media, '/missing', '/bad.json')");
+        let together = |uri: &'static str| {
+            futures::future::join_all((0..5).map(|_| call(&s, "GET", uri, None, T)))
+        };
+        for (status, body) in together("/api/v1/items/1/chapters").await {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("Intro"), "{body}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Waiting for a file that turns out broken doesn't fetch it again.
+        for (status, _) in together("/api/v1/items/3/chapters").await {
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // A request that gives up while fetching leaves it to the next.
+        let uri = "/api/v1/items/1/transcript";
+        let soon = std::time::Duration::from_millis(20);
+        let gave_up = tokio::time::timeout(soon, call(&s, "GET", uri, None, T));
+        assert!(gave_up.await.is_err());
+        assert_eq!(call(&s, "GET", uri, None, T).await.0, StatusCode::OK);
+
+        // Only the files being fetched have a lock.
+        let _lock = s.media_fetch("https://p.example/other");
+        assert_eq!(s.media_fetches.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

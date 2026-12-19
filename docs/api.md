@@ -62,7 +62,8 @@ with `"from": id` only that item and the older ones after it. `updated` counts
 the items that were unread.
 
 A chapters or transcript file that can't be fetched or read is a 502, and stays
-one for 15 minutes without being fetched again.
+one for 15 minutes without being fetched again. Requests for the same file that
+arrive together share one fetch.
 
 `DELETE /api/v1/me` is for signing out: it revokes the device whose token it is
 sent with, which then gets 401s like any revoked device.
