@@ -24,7 +24,7 @@ cargo-fuzz = true
 [dependencies]
 ammonia       = "4.2.4"
 anyhow        = "1.0.104"
-feed-rs       = "3.0.0"
+feed-rs       = "3.1.0"
 libfuzzer-sys = "0.4"
 pressbox-api  = { path = "../crates/pressbox-api" }
 regex         = "1.13.1"

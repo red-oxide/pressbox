@@ -72,6 +72,9 @@ own releases.
 - An item with no id, link or title keeps the id it is first given. It got a
   random one on every fetch, so it kept coming back as a new unread item.
 
+- An episode with an absurd duration no longer keeps its whole feed from being
+  read (feed-rs 3.1.0). That also ends the use of chrono, which is unmaintained.
+
 - `pressboxctl opml-to-toml` and `pressboxctl discover --toml` print feeds for
   `pressbox.toml`, and the OPML commands read standard input with `-`.
 

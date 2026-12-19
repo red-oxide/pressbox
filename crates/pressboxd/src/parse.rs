@@ -157,7 +157,7 @@ pub fn parse_raw(body: &[u8], uri: Option<&str>) -> Result<(ParsedFeed, Vec<RawI
                 author: e.authors.into_iter().find_map(|p| p.name),
                 summary: e.summary.map(|s| s.content),
                 content: e.content.and_then(|c| c.body),
-                published: e.published.or(e.updated).map(|d| d.timestamp()),
+                published: e.published.or(e.updated).map(|d| d.timestamp().as_second()),
                 url,
             };
             if item.guid.is_empty() {
@@ -455,6 +455,27 @@ mod tests {
             assert_eq!(first, guids(uri), "the same on every fetch");
             let distinct: std::collections::HashSet<_> = first.iter().collect();
             assert_eq!(distinct.len(), 4);
+        }
+    }
+
+    /// Found by fuzzing: feed-rs before 3.1 panicked on each of these.
+    #[test]
+    fn absurd_durations_dont_lose_the_feed() {
+        for duration in [
+            "99999999999999999999999",
+            "99999999999999999999:00:00",
+            "5124095576030432:00:00",
+            "\u{663}\u{664}",
+        ] {
+            let rss = format!(
+                r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+                <channel><title>T</title><item><title>one</title><guid>1</guid>
+                <enclosure url="https://example.com/1.mp3" type="audio/mpeg"/>
+                <itunes:duration>{duration}</itunes:duration></item></channel></rss>"#
+            );
+            let (_, items) = parse(rss.as_bytes(), None).unwrap();
+            assert_eq!(items[0].title, "one", "{duration}");
+            assert_eq!(items[0].media.as_ref().unwrap().duration, None);
         }
     }
 

@@ -25,10 +25,6 @@ fuzz_target!(|input: &[u8]| {
             // Not allowed in XML at all.
             .replace(|c: char| c.is_control() && c != '\t', "")
     };
-    // feed-rs 3.0 panics on a duration whose digits don't fit a number, or
-    // aren't ASCII; 3.1 doesn't. Kept from it until pressboxd has that.
-    let short =
-        |value: String| -> String { value.chars().filter(char::is_ascii).take(15).collect() };
     let feed = format!(
         r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">
 <channel><title>{}</title><link>{}</link><itunes:image href="{}"/><podcast:medium>{}</podcast:medium>
@@ -51,7 +47,7 @@ fuzz_target!(|input: &[u8]| {
         next(),
         next(),
         next(),
-        short(next()),
+        next(),
         next(),
         next(),
         next(),
