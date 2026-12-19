@@ -94,6 +94,9 @@ own releases.
 
 ### Project
 
+- Dependabot opens a weekly pull request that updates `Cargo.lock`, as it does
+  for GitHub Actions.
+
 - `just demo` (`demo/demo.py`) runs pressboxd against made-up feeds (news, a
   blog and a podcast with chapters and a transcript), with a throwaway database
   and the static token `demo-token`, so screenshots and client testing show no
