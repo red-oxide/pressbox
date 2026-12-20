@@ -4706,7 +4706,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "pressbox"
-version = "26.0.0"
+version = "26.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4722,7 +4722,7 @@ dependencies = [
 
 [[package]]
 name = "pressbox-api"
-version = "26.0.0"
+version = "26.1.0"
 dependencies = [
  "serde",
  "utoipa",
@@ -4730,7 +4730,7 @@ dependencies = [
 
 [[package]]
 name = "pressbox-iced"
-version = "26.0.0"
+version = "26.1.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4754,7 +4754,7 @@ dependencies = [
 
 [[package]]
 name = "pressboxd"
-version = "26.0.0"
+version = "26.1.0"
 dependencies = [
  "ammonia",
  "anyhow",

@@ -20,6 +20,8 @@ own releases.
 
 ## [Unreleased]
 
+## [26.1.0] - 2026-12-20
+
 ### Upgrading
 
 - Take a backup first, with `sudo pressboxctl backup`. The database is upgraded
@@ -437,4 +439,5 @@ The first release.
   its notes.
 
 [26.0.0]: https://github.com/red-oxide/pressbox/releases/tag/v26.0.0
-[unreleased]: https://github.com/red-oxide/pressbox/compare/v26.0.0...HEAD
+[26.1.0]: https://github.com/red-oxide/pressbox/releases/tag/v26.1.0
+[unreleased]: https://github.com/red-oxide/pressbox/compare/v26.1.0...HEAD
