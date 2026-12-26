@@ -19,9 +19,9 @@
     "type": "github",
     "owner": "red-oxide",
     "repo": "devfmt",
-    "rev": "d76bc10ca2e6b43437f58e1c49da9813e9881981",
-    "narHash": "sha256-7ev62xvwUXlFC+HeuQ0l1siZconyYVpxD4siSGgiB+Y=",
-    "lastModified": 1798177483,
+    "rev": "d269630c424384765cf4116dde85b2ea8ce9aaa8",
+    "narHash": "sha256-NpzRO6i4G89yQxzRXeKpri8Ufv7WaS5W5rJM+c2eloc=",
+    "lastModified": 1798263825,
     "public": true
   },
   "fenix": {
@@ -46,9 +46,9 @@
     "type": "github",
     "owner": "nixos",
     "repo": "nixpkgs",
-    "rev": "23bf3288d87fd6d46b0f2ef6e7050b770839f5d6",
-    "narHash": "sha256-NxW4dvb9hbBje56jymYsBWiG0ychvcbDJknuLDnO7zE=",
-    "lastModified": 1797460341,
+    "rev": "cdaea047fcab9e534ffff5011e32872ec500665d",
+    "narHash": "sha256-2rvXFYkA23euPm2t5DRYd3QPDFRqZ29gRciOCJCUpuU=",
+    "lastModified": 1798133650,
     "public": true
   }
 }
