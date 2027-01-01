@@ -17,4 +17,5 @@ jobs:
     uses: red-oxide/github-workflows/.github/workflows/check.yml@master
     with:
       cachix: red-oxide
-    secrets: inherit
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
