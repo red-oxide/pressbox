@@ -20,6 +20,18 @@ own releases.
 
 ## [Unreleased]
 
+### Security
+
+- A feed on a public server can no longer redirect pressboxd to a private
+  address or to the machine it runs on. Feeds that are themselves on the local
+  network still may, and so may any feed with `fetchPrivateAddresses = true`.
+
+- A feed title made of very many `<` no longer keeps pressboxd busy for hours,
+  which held up every other feed. Titles are cut at 4096 bytes.
+
+- Updated ammonia, html2text, zbus and zvariant for their security advisories.
+  None is known to have affected pressbox.
+
 ## [26.1.0] - 2026-12-20
 
 ### Upgrading
