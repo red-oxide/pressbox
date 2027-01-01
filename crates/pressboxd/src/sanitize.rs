@@ -125,22 +125,33 @@ const TITLE_TAGS: &[&str] = &[
 /// [`TITLE_TAGS`], opening or closing, with or without attributes.
 fn is_title_tag(inner: &str) -> bool {
     let inner = inner.strip_prefix('/').unwrap_or(inner);
-    let name = inner
-        .split(|c: char| c.is_whitespace() || c == '/')
-        .next()
-        .unwrap_or_default();
-    TITLE_TAGS.contains(&name)
+    // Looks no further than the name: what follows can be very long.
+    TITLE_TAGS.iter().any(|tag| {
+        inner.strip_prefix(tag).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || c == '/')
+        })
+    })
 }
+
+/// The longest title kept, in bytes. Real ones are far shorter.
+const MAX_TITLE: usize = 4096;
 
 /// A title as plain text on one line. Titles are shown as text by every
 /// client, so markup is removed rather than cleaned; `markup` says how
 /// much of what looks like a tag really is one.
 pub fn title(raw: &str, markup: Markup) -> String {
-    match markup {
+    let mut title = match markup {
         Markup::Text => raw.split_whitespace().collect::<Vec<_>>().join(" "),
         Markup::Html => text(raw),
         Markup::Unknown => plain(raw, is_title_tag),
+    };
+    if title.len() > MAX_TITLE {
+        let end = (0..=MAX_TITLE).rev().find(|&at| title.is_char_boundary(at));
+        title.truncate(end.unwrap_or(0));
     }
+    title
 }
 
 /// [`text`], removing only the tags `is_tag` accepts (it is given what
@@ -150,12 +161,23 @@ fn plain(html: &str, is_tag: impl Fn(&str) -> bool) -> String {
     // Whitespace (or a tag) seen since the last character written.
     let mut gap = false;
     let mut rest = html;
+    // Where the next `>` is in `html`, or its length if there are no more.
+    // Looked up again only once passed: finding it anew for each `<` would
+    // take hours for a few megabytes of them.
+    let mut close = 0;
     while let Some(c) = rest.chars().next() {
         let (c, len) = match c {
-            '<' => match rest.find('>') {
-                Some(end) if is_tag(&rest[1..end]) => (' ', end + 1),
-                _ => ('<', 1),
-            },
+            '<' => {
+                let at = html.len() - rest.len();
+                if close <= at {
+                    close = rest.find('>').map_or(html.len(), |end| at + end);
+                }
+                if close < html.len() && is_tag(&html[at + 1..close]) {
+                    (' ', close - at + 1)
+                } else {
+                    ('<', 1)
+                }
+            }
             '&' => ENTITIES
                 .iter()
                 .find(|(entity, _)| rest.starts_with(entity))
@@ -332,6 +354,24 @@ mod tests {
         ] {
             assert_eq!(title(raw, markup), expected, "{raw:?} as {markup:?}");
         }
+    }
+
+    #[test]
+    fn long_runs_of_brackets_take_no_time() {
+        let brackets = "<".repeat(5_000_000);
+        let started = std::time::Instant::now();
+        for raw in [brackets.clone(), format!("{brackets}>")] {
+            let kept = title(&raw, Markup::Unknown);
+            assert_eq!(kept.len(), MAX_TITLE);
+        }
+        assert_eq!(title(&brackets, Markup::Html).len(), MAX_TITLE);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn long_titles_are_cut_between_characters() {
+        let kept = title(&"日".repeat(MAX_TITLE), Markup::Text);
+        assert_eq!(kept.len(), MAX_TITLE - MAX_TITLE % 3);
     }
 
     #[test]

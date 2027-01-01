@@ -72,6 +72,21 @@ pub fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Whether a feed's configured address is somewhere only the configuration
+/// could send pressboxd: not public, or this machine.
+async fn is_local(url: &reqwest::Url) -> bool {
+    let own = own_addresses();
+    let host = match url.host() {
+        Some(url::Host::Ipv4(ip)) => return refusal(ip.into(), &own).is_some(),
+        Some(url::Host::Ipv6(ip)) => return refusal(ip.into(), &own).is_some(),
+        Some(url::Host::Domain(host)) => host,
+        None => return false,
+    };
+    tokio::net::lookup_host((host, 0))
+        .await
+        .is_ok_and(|mut addrs| addrs.any(|a| refusal(a.ip(), &own).is_some()))
+}
+
 /// Whether an address is out on the internet, rather than loopback, the
 /// local network, a VPN's range (CGNAT, which Tailscale uses) or a range
 /// set aside for something else.
@@ -269,6 +284,9 @@ fn public_builder() -> reqwest::ClientBuilder {
 #[derive(Clone)]
 pub struct Links {
     http: reqwest::Client,
+    /// The same, leaving redirects to [`get_feed`]. `None` if anything may be
+    /// reached.
+    hops: Option<reqwest::Client>,
     public_only: bool,
 }
 
@@ -277,6 +295,11 @@ impl Links {
     pub fn public() -> Result<Self> {
         Ok(Self {
             http: public_builder().build()?,
+            hops: Some(
+                public_builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+            ),
             public_only: true,
         })
     }
@@ -295,6 +318,7 @@ impl Links {
     pub fn unrestricted(http: reqwest::Client) -> Self {
         Self {
             http,
+            hops: None,
             public_only: false,
         }
     }
@@ -466,7 +490,7 @@ pub async fn run_due(state: Arc<AppState>, default_interval: u64) -> Option<Refr
 
 async fn refresh_one(state: Arc<AppState>, target: FetchTarget) -> Refreshed {
     let now = now();
-    let (mut result, items, outcome) = match poll(&state.http, &target, now).await {
+    let (mut result, items, outcome) = match poll(&state.http, &state.links, &target, now).await {
         Ok(Polled::Fresh {
             result,
             items,
@@ -848,15 +872,23 @@ fn redirect_target(resp: &reqwest::Response, from: &reqwest::Url) -> Option<reqw
 /// good: as far as the redirects are permanent. After a temporary one the
 /// address may be different next time. `http` must not follow redirects
 /// itself, as it wouldn't say which kind they were.
+///
+/// The configuration chose the feed's own host, but its server chooses where
+/// a redirect goes. So one to another host only reaches public addresses, as
+/// with anything else from a feed, unless the feed itself is on the local
+/// network.
 async fn get_feed(
     http: &reqwest::Client,
+    links: &Links,
     target: &FetchTarget,
 ) -> Result<(reqwest::Response, Option<String>), PollError> {
-    let mut url = reqwest::Url::parse(&target.url)?;
+    let configured = reqwest::Url::parse(&target.url)?;
+    let mut url = configured.clone();
+    let mut client = http;
     let mut moved_to = None;
     let mut permanent = true;
     for _ in 0..=MAX_REDIRECTS {
-        let mut req = http.get(url.clone());
+        let mut req = client.get(url.clone());
         if let Some(etag) = &target.etag {
             req = req.header(IF_NONE_MATCH, etag);
         }
@@ -873,6 +905,16 @@ async fn get_feed(
         );
         if permanent {
             moved_to = Some(to.to_string());
+        }
+        client = http;
+        if let Some(hops) = &links.hops
+            && to.host() != configured.host()
+            && !is_local(&configured).await
+        {
+            if let Some(why) = names_refused_address(&to) {
+                return Err(format!("redirected to {to}, {why}").into());
+            }
+            client = hops;
         }
         url = to;
     }
@@ -898,8 +940,13 @@ fn link_header(headers: &HeaderMap, rel: &str) -> Option<String> {
         })
 }
 
-async fn poll(http: &reqwest::Client, target: &FetchTarget, now: i64) -> Result<Polled, PollError> {
-    let (resp, moved_to) = get_feed(http, target).await?;
+async fn poll(
+    http: &reqwest::Client,
+    links: &Links,
+    target: &FetchTarget,
+    now: i64,
+) -> Result<Polled, PollError> {
+    let (resp, moved_to) = get_feed(http, links, target).await?;
     let status = resp.status();
     let headers = resp.headers();
     let max_age = max_age(headers);
@@ -1281,6 +1328,7 @@ mod tests {
         // Refused whether the address is written out or behind a name.
         let public = Links {
             http: public_builder().no_proxy().build().unwrap(),
+            hops: None,
             public_only: true,
         };
         let error = download(&public, &format!("http://{addr}/file"), 100)
@@ -1323,6 +1371,79 @@ mod tests {
         let body = download(&any, &format!("{by_name}/to-address"), 100).await;
         assert_eq!(body.unwrap(), b"ok");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn public_feeds_cant_redirect_to_private_addresses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::{Router, response::Redirect, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let to = |location: String| get(move || async move { Redirect::temporary(&location) });
+        let app = Router::new()
+            .route(
+                "/feed",
+                get(move || async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    "ok"
+                }),
+            )
+            .route("/to-address", to(format!("http://{addr}/feed")))
+            .route(
+                "/to-name",
+                to(format!("http://localhost:{}/feed", addr.port())),
+            )
+            .route("/same-host", to("/feed".to_owned()));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        // Stands for a public server: only this client can find the name.
+        let http = builder()
+            .no_proxy()
+            .resolve("feeds.example", addr)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut links = Links::public().unwrap();
+        links.hops = Some(
+            public_builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+        );
+        let target = |host: &str, path: &str| FetchTarget {
+            url: format!("http://{host}:{}/{path}", addr.port()),
+            etag: None,
+            last_modified: None,
+            interval: 600,
+            fail_count: 0,
+            full_text: false,
+            pushed: false,
+        };
+        let public = |path| target("feeds.example", path);
+
+        for path in ["to-address", "to-name"] {
+            assert!(
+                get_feed(&http, &links, &public(path)).await.is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "never asked");
+
+        // Its own host is fine, and so is anywhere for a feed that is itself
+        // on the local network, or with `fetch_private_addresses`.
+        assert!(get_feed(&http, &links, &public("same-host")).await.is_ok());
+        for host in ["127.0.0.1", "localhost"] {
+            let local = target(host, "to-name");
+            assert!(get_feed(&http, &links, &local).await.is_ok(), "{host}");
+        }
+        let anywhere = Links::anywhere().unwrap();
+        let free = get_feed(&http, &anywhere, &public("to-address")).await;
+        assert!(free.is_ok());
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
