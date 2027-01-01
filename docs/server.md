@@ -109,7 +109,7 @@ clients until they unstar them. Adding it back resumes it.
 | `maxAgeDays` | `null` | Remove items older than this (starred ones stay) |
 | `behindProxy` | `false` | Behind a reverse proxy or `tailscale serve`; see [Pairing](./pairing.md) |
 | `publicUrl` | `null` | Where the internet can reach this server, for [feeds that push](#feeds-that-push) |
-| `fetchPrivateAddresses` | `false` | Also fetch what feeds link to from private addresses |
+| `fetchPrivateAddresses` | `false` | Also fetch what feeds link or redirect to from private addresses |
 | `backup.enable` | `true` | Daily copy to `/var/lib/private/pressbox/backups` |
 | `backup.schedule` | `daily` | systemd OnCalendar |
 | `backup.keep` | `14` | |
