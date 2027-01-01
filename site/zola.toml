@@ -39,6 +39,7 @@ nav = [
 ]
 og_image = { path = "logo-512.png", width = 512, height = 512 }
 site_css = true
+theme = "barnstorm"
 
 [markdown]
 github_alerts = true
