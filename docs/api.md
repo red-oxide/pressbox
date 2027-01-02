@@ -120,6 +120,12 @@ made now, and an `at` in the future counts as now. For the queue, `at` is when
 the list was made: episodes marked read since are left out, and the answer is the
 queue as it then is.
 
+### Connections
+
+A connection is closed after 75 seconds without a new request, when a request's
+body stops arriving for a minute, and when an answer isn't read for two. Ask
+again on a new one; HTTP libraries do so by themselves.
+
 ### Events
 
 `GET /api/v1/events` stays open and says when something changes, as server-sent

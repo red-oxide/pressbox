@@ -26,6 +26,7 @@ mod openapi;
 mod pairing;
 mod parse;
 mod sanitize;
+mod serve;
 mod systemd;
 mod websub;
 
@@ -387,10 +388,8 @@ impl Server {
             shutdown.await;
             closing.events.close();
         };
-        let api = api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
-        let served = axum::serve(self.listener, api)
-            .with_graceful_shutdown(shutdown)
-            .await;
+        let limits = serve::Limits::default();
+        serve::serve(self.listener, api::router(state), limits, shutdown).await;
         scheduler.abort();
         if let Some(backups) = backups {
             backups.abort();
@@ -398,7 +397,7 @@ impl Server {
         tidying.abort();
         control.abort();
         let _ = std::fs::remove_file(&self.control_path);
-        Ok(served?)
+        Ok(())
     }
 }
 
