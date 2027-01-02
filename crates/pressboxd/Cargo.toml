@@ -24,6 +24,12 @@ dom_smoothie = "0.19"
 feed-rs = "3.1.0"
 futures = "0.3.34"
 getrandom = "0.4.3"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = [
+  "tokio",
+  "server",
+  "server-graceful",
+] }
 image = { version = "0.25.10", default-features = false, features = [
   "gif",
   "jpeg",
@@ -57,9 +63,11 @@ tokio = { version = "1.54.1", features = [
   "time",
 ] }
 toml = "1.2.1"
+tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.6.11", default-features = false, features = [
   "compression-br",
   "compression-gzip",
+  "timeout",
 ] }
 tracing = "0.1.44"
 tracing-journald = "0.3.2"
@@ -70,4 +78,3 @@ utoipa-axum = "0.3.0"
 
 [dev-dependencies]
 http-body-util = "0.1.5"
-tower          = { version = "0.5.3", features = ["util"] }

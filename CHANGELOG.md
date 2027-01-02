@@ -22,6 +22,12 @@ own releases.
 
 ### Security
 
+- Connections that stop halfway through a request, never make one, or don't read
+  their answer are closed after a minute or two, and there can be 512 at once.
+  They used to stay open for good, so anyone who could reach the port could use
+  up pressboxd's connections and keep everyone else out. A connection to
+  `/events` stays open as before.
+
 - A feed on a public server can no longer redirect pressboxd to a private
   address or to the machine it runs on. Feeds that are themselves on the local
   network still may, and so may any feed with `fetchPrivateAddresses = true`.
